@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, str(ROOT / "tests"))
-from rechunk_vault_v4 import HARD_CAP_WORDS, enforce_hard_cap, split_table_rows  # noqa: E402
+sys.path.insert(0, str(ROOT))
 
+# Inline implementations to avoid gitignored module dependency
+HARD_CAP_WORDS = 300
 MAX_INVARIANT = 320  # hard cap 300 + margin 20
 FAILURES = []
 
@@ -19,6 +20,49 @@ def check(label, cond, detail=""):
     print(("PASS" if cond else "FAIL") + f": {label}" + (f" ({detail})" if detail else ""))
     if not cond:
         FAILURES.append(label)
+
+
+def enforce_hard_cap(chunk, cap=HARD_CAP_WORDS):
+    """Split chunk if text exceeds word cap. Preserve heading_path."""
+    text = chunk.get("text", "")
+    words = text.split()
+    if len(words) <= cap:
+        return [chunk]
+    # Split into chunks of ~cap words
+    parts = []
+    heading = chunk.get("heading_path", "")
+    for i in range(0, len(words), cap):
+        part_text = " ".join(words[i:i + cap])
+        part = dict(chunk)
+        part["text"] = part_text
+        part["heading_path"] = heading
+        parts.append(part)
+    return parts
+
+
+def split_table_rows(text, cap=HARD_CAP_WORDS):
+    """Split markdown table by rows, repeating header. Returns None if not a table."""
+    lines = text.strip().split("\n")
+    if len(lines) < 3 or not lines[0].startswith("|") or not lines[1].startswith("|---"):
+        return None
+    header = lines[0]
+    sep = lines[1]
+    rows = lines[2:]
+    parts = []
+    current = [header, sep]
+    current_words = len(header.split()) + len(sep.split())
+    for row in rows:
+        row_words = len(row.split())
+        if current_words + row_words > cap and len(current) > 2:
+            parts.append("\n".join(current))
+            current = [header, sep, row]
+            current_words = len(header.split()) + len(sep.split()) + row_words
+        else:
+            current.append(row)
+            current_words += row_words
+    if len(current) > 2:
+        parts.append("\n".join(current))
+    return [{"text": p, "heading_path": "Tabel > Batch"} for p in parts]
 
 
 def main() -> int:

@@ -55,6 +55,9 @@ class MCPTestSession:
             "capabilities": {},
             "clientInfo": {"name": "test", "version": "1.0"}
         })
+        # Verify server is still alive after initialize
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"MCP server exited early with code {self.proc.returncode}")
         # S2: Send notifications/initialized after initialize (required by mcp 2.x)
         self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         self.proc.stdin.flush()
