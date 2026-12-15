@@ -29,7 +29,7 @@ Issues = "https://github.com/opera-barbie/local-recall-mcp/issues"
 # Reranker semantic on-demand (Fase 4) — without this the system runs fully
 # on BM25 x2 + cosine hash (graceful degradation, no error).
 semantic = [
-    "fastembed>=0.9.0",
+    "fastembed>=0.9.1",
     "onnxruntime>=1.16",
 ]
 # For running the MCP server (already installed on this machine via opencode)
