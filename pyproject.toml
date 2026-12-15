@@ -34,7 +34,7 @@ semantic = [
 ]
 # For running the MCP server (already installed on this machine via opencode)
 mcp = [
-    "mcp>=1.0",
+    "mcp>=2.3.0",
 ]
 
 [tool.local-recall-mcp]
