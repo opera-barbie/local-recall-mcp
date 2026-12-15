@@ -30,7 +30,7 @@ Issues = "https://github.com/opera-barbie/local-recall-mcp/issues"
 # on BM25 x2 + cosine hash (graceful degradation, no error).
 semantic = [
     "fastembed>=0.9.0",
-    "onnxruntime>=1.16",
+    "onnxruntime>=1.24.3",
 ]
 # For running the MCP server (already installed on this machine via opencode)
 mcp = [
