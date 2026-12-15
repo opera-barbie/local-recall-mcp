@@ -22,13 +22,34 @@ def check(label, cond, detail=""):
         FAILURES.append(label)
 
 
+def is_markdown_table(text):
+    """Check if text is a markdown table."""
+    lines = text.strip().split("\n")
+    return len(lines) >= 3 and lines[0].startswith("|") and lines[1].startswith("|---")
+
+
 def enforce_hard_cap(chunk, cap=HARD_CAP_WORDS):
-    """Split chunk if text exceeds word cap. Preserve heading_path."""
+    """Split chunk if text exceeds word cap. Preserve heading_path.
+    For markdown tables, use row-based splitting to preserve headers."""
     text = chunk.get("text", "")
     words = text.split()
     if len(words) <= cap:
         return [chunk]
-    # Split into chunks of ~cap words
+    
+    # If it's a markdown table, use table-aware splitting
+    if is_markdown_table(text):
+        table_parts = split_table_rows(text, cap)
+        if table_parts:
+            parts = []
+            heading = chunk.get("heading_path", "")
+            for tp in table_parts:
+                part = dict(chunk)
+                part["text"] = tp["text"]
+                part["heading_path"] = tp.get("heading_path", heading)
+                parts.append(part)
+            return parts
+    
+    # Regular word-based splitting for non-tables
     parts = []
     heading = chunk.get("heading_path", "")
     for i in range(0, len(words), cap):
