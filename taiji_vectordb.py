@@ -595,6 +595,11 @@ class TaijiVectorDB:
             return None
 
     def learn(self, text, metadata=None, save=True):
+        """Store explicit or high-value domain notes/chunks into vault (never personal user facts).
+        kind='solution' convention (Fase 5B): set metadata={"kind": "solution"} for compact
+        Problem -> Root Cause -> Verified Fix notes, so solved patterns can be reused without
+        re-reasoning; allowed kinds: doc (default) | note | solution. created_at is auto-stamped (UTC ISO-8601).
+        Disabled when TAIJI_READ_ONLY=1."""
         v = self._encode(text)
         meta = self._provenance(metadata)  # Fase 5A: created_at + kind otomatis
         self.texts.append(text)
