@@ -233,7 +233,7 @@ _p5c = _sp.run([sys.executable, str(ROOT / "evaluate.py"), "--append-case", "q5"
 check("C5 query sama + doc baru -> merge", _p5c.returncode == 0, f"rc={_p5c.returncode}")
 
 # File tetap valid JSONL
-check("C5 file tetap valid JSONL", Path("g.jsonl").exists(), "file exists")
+check("C5 file tetap valid JSONL", _g5.exists(), "file exists")
 
 # Input kosong -> exit 1
 _p5d = _sp.run([sys.executable, str(ROOT / "evaluate.py"), "--append-case", "", "d5", "--golden", str(_g5)],
