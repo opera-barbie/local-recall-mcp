@@ -2,7 +2,7 @@
 
 Local-first, zero-GPU memory MCP server for AI agents — hybrid BM25, Poincaré hyperbolic folding, and Bohm's Implicate Order.
 
-[![CI](https://github.com/opera-barbie/local-recall-mcp/workflows/CI/badge.svg)](https://github.com/opera-barbie/local-recall-mcp/actions)
+[![CI](https://github.com/opera-barbie/local-recall-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/opera-barbie/local-recall-mcp/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io/)
@@ -26,7 +26,10 @@ pip install -e .
 # 2. Generate config (auto on first run — dim/depth tuned to your machine)
 python hardware_probe.py
 
-# 3. Verify (must exit 0)
+# 3. Index example docs (optional — 8 neutral .md files)
+python -c "from taiji_vectordb import TaijiVectorDB; import os, glob; db=TaijiVectorDB(); [db.learn(open(f).read()) for f in glob.glob('examples/*.md')]; print(f'Indexed {len(db.texts)} docs')"
+
+# 4. Verify (must exit 0)
 python run_checks.py
 ```
 
@@ -93,7 +96,8 @@ python run_checks.py
 | MRR | **0.7833** | ≥ 0.75 |
 | nDCG@3 | **0.7192** | ≥ 0.40 |
 
-Measured on 20-query example golden set via `python evaluate.py --gate`.  
+Measured on a **20-query domain evaluation set** (604+ chunks, `TAIJI_EMBEDDING=hash`) via `python evaluate.py --gate`.  
+Separate from the minimal `examples/golden_set.example.jsonl` CI smoke corpus.  
 All 7 verification steps pass: `python run_checks.py` exits 0.
 
 ---
