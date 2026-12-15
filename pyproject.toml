@@ -37,6 +37,16 @@ mcp = [
     "mcp>=1.0",
 ]
 
+[tool.setuptools]
+py-modules = [
+    "taiji_vectordb",
+    "thinker_mcp_server",
+    "hardware_probe",
+    "evaluate",
+    "run_checks",
+    "test_server",
+]
+
 [tool.local-recall-mcp]
 # Single verification gate: python run_checks.py
 gate = "python evaluate.py --gate"
