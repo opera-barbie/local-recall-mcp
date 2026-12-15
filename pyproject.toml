@@ -1,0 +1,44 @@
+[project]
+name = "local-recall-mcp"
+version = "0.1.0"
+description = "Local-first, zero-GPU memory MCP server for AI agents — hybrid BM25 x2 + cosine f0 + Poincaré resonance 2-layer + adaptive semantic reranker"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "rank-bm25>=0.2.2",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.urls]
+Homepage = "https://github.com/opera-barbie/local-recall-mcp"
+Repository = "https://github.com/opera-barbie/local-recall-mcp"
+Issues = "https://github.com/opera-barbie/local-recall-mcp/issues"
+
+[project.optional-dependencies]
+# Reranker semantic on-demand (Fase 4) — without this the system runs fully
+# on BM25 x2 + cosine hash (graceful degradation, no error).
+semantic = [
+    "fastembed>=0.9.0",
+    "onnxruntime>=1.16",
+]
+# For running the MCP server (already installed on this machine via opencode)
+mcp = [
+    "mcp>=1.0",
+]
+
+[tool.local-recall-mcp]
+# Single verification gate: python run_checks.py
+gate = "python evaluate.py --gate"
+contract = "python test_server.py --verbose"
+reranker = "python tests/test_semantic_rerank.py"
