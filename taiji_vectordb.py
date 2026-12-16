@@ -172,6 +172,30 @@ def _freshness_alpha(config=None):
         val = 0.0
     return val
 
+def _hyp_fusion_weight(config=None):
+    """P2: bobot cabang hiperbolik (geodesik Lorentz + radial-depth) dalam fusion RRF.
+    Default 0.0 (OFF) sehingga Stage-1 BM25x2+cosine murni sampai ablation membuktikan
+    aman (MRR >= 0.7667 & Recall@3 >= 0.7250). Prioritas: env TAIJI_HYP_FUSION_WEIGHT
+    (float >= 0.0) > config hyp_fusion_weight > 0.0. Negatif/NaN/tak-terbaca -> 0.0."""
+    val = None
+    env = os.environ.get("TAIJI_HYP_FUSION_WEIGHT", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_HYP_FUSION_WEIGHT tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("hyp_fusion_weight", 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+    if not (val >= 0.0):  # negatif / NaN -> off
+        val = 0.0
+    return val
+
 # --- BACKEND EMBEDDING: fastembed (semantic, ONNX tanpa torch) vs hash-crc32 (legacy) ---
 # PLAN §2.3: all-MiniLM-L6-v2 (384-dim) via fastembed; overlay TAIJI_EMBEDDING_MODEL untuk model lain.
 # Marker embedding.json di DATA_DIR mencatat backend yang membangun vectors.npy
@@ -311,6 +335,31 @@ def _relative_resonance(d1: float, d2: float) -> float:
     mx = max(d1, d2, 1e-3)
     return min(abs(d1 - d2) / mx, 1.0)
 
+# --- P2: Dual-space Poincare-Lorentz fusion (HyperbolicRAG, arXiv:2511.18808 & HypRAG arXiv:2602.07739) ---
+def _poincare_to_lorentz(u: np.ndarray) -> np.ndarray:
+    """Poincare ball -> Lorentz hyperboloid (K=-1), VEKTORISASI batch (deterministik, NumPy murni).
+    u (..., dim) dengan ||u|| < 1  ->  x = ((1+||u||^2)/(1-||u||^2), 2u/(1-||u||^2)) di R^{1+dim}.
+    r2 di-clip ke 1-1e-6: denom > 0 dijamin -> selalu finite di dekat max_norm=0.98 (uji P2)."""
+    u = np.asarray(u, dtype=np.float64)
+    single = (u.ndim == 1)
+    u2 = np.atleast_2d(u)
+    r2 = np.sum(u2 * u2, axis=-1, keepdims=True)
+    r2 = np.minimum(r2, 1.0 - 1e-6)  # jaga ball interior -> finite
+    denom = 1.0 - r2
+    x0 = (1.0 + r2) / denom
+    xs = 2.0 * u2 / denom
+    out = np.concatenate([x0, xs], axis=-1)
+    return out[0] if single else out
+
+def _lorentz_geodesic(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Jarak geodesik Lorentz: d_L(x, y) = arccosh(max(1.0, x0*y0 - dot(x_space, y_space))).
+    Batched: x (N, 1+dim) vs y (M, 1+dim) -> (N, M); input 1-D dianggap 1 baris.
+    Minkowski <x,y>_L >= 1 untuk titik di hiperboloid -> arccosh aman (max dengan 1.0)."""
+    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    y = np.atleast_2d(np.asarray(y, dtype=np.float64))
+    mink = x[:, :1] * y[:, :1].T - (x[:, 1:] @ y[:, 1:].T)
+    return np.arccosh(np.maximum(1.0, mink))
+
 class TaijiVectorDB:
     def __init__(self, dim=None, depth=None, config=None):
         c = config or {}
@@ -322,6 +371,9 @@ class TaijiVectorDB:
         # P1: freshness decay deterministik (arXiv:2606.01435) — default 0.0 (OFF),
         # env TAIJI_FRESHNESS_ALPHA > config freshness_alpha > 0.0 (lihat _freshness_alpha)
         self.freshness_alpha = _freshness_alpha(c)
+        # P2: dual-space Poincare-Lorentz fusion (arXiv:2511.18808) — default 0.0 (OFF)
+        # sehingga Stage-1 BM25x2+cosine utuh; env TAIJI_HYP_FUSION_WEIGHT > config > 0.0
+        self.hyp_fusion_weight = _hyp_fusion_weight(c)
         self.texts = []
         self.vectors = []  # shape (N, 2, dim): [f0_explicate, f_deep_implicate]
         self.metas = []
@@ -331,6 +383,9 @@ class TaijiVectorDB:
         self._bm25_dirty = False
         self._lorentz_f0_mat = None  # cached Lorentz matrix for Explicate f0 vectors
         self._f0_norm_mat = None  # cached L2-normalized f0 matrix untuk cosine rank (Fase 3)
+        self._hyp_f0_mat = None  # P2: cache Lorentz hyperboloid f0 (N, 1+dim)
+        self._hyp_deep_mat = None  # P2: cache Lorentz hyperboloid f_deep (N, 1+dim)
+        self._hyp_f0_norms = None  # P2: cache ||f0|| Poincare (radial-depth alignment)
         self._sem_cache = {}  # idx -> unit vektor fastembed 384-dim (reranker Fase 4, RAM-only)
         self._load_lock = threading.Lock()  # Stage2 PathA: guard mtime auto-reload (ask/feel vs swap eksternal)
         self._texts_mtime_ns = None  # st_mtime_ns texts aktif (.json/.json.gz) saat terakhir _load/_save; None = belum termuat
@@ -523,6 +578,9 @@ class TaijiVectorDB:
                 # Invalidate Lorentz cache when vectors are loaded
                 self._lorentz_f0_mat = None
                 self._f0_norm_mat = None
+                self._hyp_f0_mat = None  # P2: cache hiperbolik ikut invalid saat reload
+                self._hyp_deep_mat = None
+                self._hyp_f0_norms = None
                 self._sem_cache = {}  # idx mapping bisa berubah saat reload dari disk
                 # BM25 index - always rebuild from current texts to avoid stale pickle
                 tokenized = [t.lower().split() for t in self.texts]
@@ -658,6 +716,9 @@ class TaijiVectorDB:
         # Invalidate Lorentz cache
         self._lorentz_f0_mat = None
         self._f0_norm_mat = None
+        self._hyp_f0_mat = None  # P2: cache hiperbolik invalid saat learn (N bertambah)
+        self._hyp_deep_mat = None
+        self._hyp_f0_norms = None
         # Persistensi: simpan ke disk agar bertahan antar restart MCP
         if save:
             self._save()
@@ -691,6 +752,38 @@ class TaijiVectorDB:
             for rank, idx in enumerate(ranks):
                 scores[idx] = scores.get(idx, 0.0) + 1.0 / (k + rank + 1)
         return sorted(scores.items(), key=lambda x: -x[1])
+
+    def _rrf_fuse_weighted(self, ranks_list, aux_ranks, aux_weight, k=60):
+        """P2: RRF standar + cabang auxiliary berbobot — sum 1/(k+rank+1)
+        + aux_weight * 1/(k+aux_rank+1). aux_weight=0 -> identik dengan _rrf_fuse."""
+        scores = {}
+        for ranks in ranks_list:
+            for rank, idx in enumerate(ranks):
+                scores[idx] = scores.get(idx, 0.0) + 1.0 / (k + rank + 1)
+        for rank, idx in enumerate(aux_ranks):
+            scores[idx] = scores.get(idx, 0.0) + aux_weight / (k + rank + 1)
+        return sorted(scores.items(), key=lambda x: -x[1])
+
+    def _hyp_scores(self, qv):
+        """P2: skor hiperbolik per dokumen (vektorisasi, deterministik, tanpa LLM).
+        = -d / (1 + d)  [d = rata-rata jarak geodesik Lorentz atas f0 & f_deep; scale-safe di (-1,0]]
+        + 1 / (1 + | ||q_f0|| - ||cand_f0|| |)  [radial-depth alignment di (0,1]]
+        -> total di (-1, 1]; norm radius memetakan query luas vs spesifik secara alami."""
+        if self._hyp_f0_mat is None:
+            U = np.stack([v[0] for v in self.vectors]).astype(np.float64)  # (N, dim) Poincare f0
+            V = np.stack([v[1] for v in self.vectors]).astype(np.float64)  # (N, dim) f_deep
+            self._hyp_f0_norms = np.linalg.norm(U, axis=1)  # radial-depth Poincare
+            self._hyp_f0_mat = _poincare_to_lorentz(U)      # (N, 1+dim) hyperboloid
+            self._hyp_deep_mat = _poincare_to_lorentz(V)
+            _log(f"[TaijiVectorDB] P2 hyp matrices built: {self._hyp_f0_mat.shape}")
+        Xq = np.atleast_2d(_poincare_to_lorentz(np.asarray(qv[0], dtype=np.float64)))  # (1, 1+dim)
+        d0 = _lorentz_geodesic(Xq, self._hyp_f0_mat)[0]   # (N,)
+        d1 = _lorentz_geodesic(Xq, self._hyp_deep_mat)[0]  # (N,)
+        d = 0.5 * (d0 + d1)
+        sim = -d / (1.0 + d)  # scale-safe: (-1, 0]
+        nq = float(np.linalg.norm(np.asarray(qv[0], dtype=np.float64)))
+        align = 1.0 / (1.0 + np.abs(nq - self._hyp_f0_norms))  # (0, 1]
+        return sim + align
 
     def _heading_boost(self, meta, query_terms):
         """Boost score if heading_path contains query terms."""
@@ -822,7 +915,19 @@ class TaijiVectorDB:
         bm25_ranks = np.argsort(bm25_scores)[::-1].tolist()
 
         # Fase 3: weighted RRF — bm25 x2, cosine x1 (terukur MRR 0.750 di golden set)
-        fused_2way = self._rrf_fuse([bm25_ranks, bm25_ranks, cos_ranks])
+        # P2: cabang hiperbolik AUX (geodesik Lorentz + radial-depth alignment) HANYA bila
+        # hyp_fusion_weight > 0; default 0.0 -> Stage-1 persis baseline (MRR 0.7667).
+        hyp_sim = None
+        if self.hyp_fusion_weight > 0.0:
+            hyp_sim = self._hyp_scores(qv)
+            hyp_ranks = np.argsort(-hyp_sim, kind="stable").tolist()
+            fused_2way = self._rrf_fuse_weighted(
+                [bm25_ranks, bm25_ranks, cos_ranks], hyp_ranks, self.hyp_fusion_weight)
+            if _debug_enabled():
+                _log(f"[TaijiVectorDB] P2 hyp fusion ON w={self.hyp_fusion_weight} "
+                     f"top1_hyp_idx={hyp_ranks[0] if hyp_ranks else None} n={len(hyp_ranks)}")
+        else:
+            fused_2way = self._rrf_fuse([bm25_ranks, bm25_ranks, cos_ranks])
         shortlist_size = max(k * 10, 50)
         shortlist = [int(idx) for idx, _ in fused_2way[:shortlist_size]]
 
@@ -925,7 +1030,7 @@ class TaijiVectorDB:
             if src_key is not None:
                 seen_src.add(src_key)
             seen_hash.add(sh)
-            out.append({
+            item = {
                 "text": text,
                 "resonance": round(resonance, 4),
                 "depth_score": round(depth_score, 4),
@@ -940,7 +1045,11 @@ class TaijiVectorDB:
                 # Fase 5B: True bila teks dipotong oleh max_chars (budget habis -> berhenti)
                 "truncated": truncated,
                 "metadata": meta
-            })
+            }
+            # P2: ekspos skor hiperbolik HANYA saat TAIJI_DEBUG=1 (diagnostik, bukan kontrak)
+            if hyp_sim is not None and _debug_enabled():
+                item["hyp_score"] = round(float(hyp_sim[idx]), 4)
+            out.append(item)
             if len(out) >= k or truncated:
                 break
 
