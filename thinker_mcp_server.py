@@ -162,6 +162,11 @@ def taiji_learn(text: str, metadata: dict = None) -> dict:
     text = _require_text(text, "text")
     if metadata is not None and not isinstance(metadata, dict):
         raise ToolError(f"metadata harus dict atau None, diterima {type(metadata).__name__}; contoh: metadata={{\"slug\": \"...\"}}")
+    # Fase 6.5: origin tier — tulisan via taiji_learn adalah 'agent' kecuali caller set eksplisit
+    if metadata is None:
+        metadata = {}
+    if "origin" not in metadata:
+        metadata["origin"] = "agent"
     if _read_only():
         raise ToolError("READ_ONLY mode: taiji_learn disabled; jalankan tanpa TAIJI_READ_ONLY untuk menulis")
     if DB is None:
@@ -186,7 +191,11 @@ def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_char
     max_chars: optional total char budget across returned chunks (default env TAIJI_MAX_CHARS, else 4500); trimmed at word/sentence boundary, 'truncated': true marks a cut chunk.
     include_superseded: optional bool (default false) - P1 deterministic freshness: false = sembunyikan chunk status='deprecated' dan chunk lama yang disupersede chunk aktif (supersedes); true = tampilkan semua. Chunk legacy tanpa field tetap tampil sebagai 'active'.
     expand_links: optional bool (default None = ikut env/CFG, OFF) - P4 1-hop [[wikilink]]/slug context expansion dari seed MATCH_FOUND dengan fail-safe anti-zombie / fan-effect / anti-query-drift / budget; hasil ekspansi di tail dengan 'expanded_from'."""
-    query = _require_text(query, "query")
+    query = _require_text(
+        query,
+        "query",
+        max_len=int(os.getenv("TAIJI_MAX_QUERY_CHARS", "2000") or "2000"),
+    )
     t0 = time.perf_counter()
     if top_k is None:
         # TAIJI_TOP_K: default top_k via env (pola qdrant-mcp-server); fallback CFG
@@ -239,7 +248,11 @@ def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_char
                 _ask_kw["expand_links"] = expand_links
         except (TypeError, ValueError):
             pass
-        out = DB.ask(query, **_ask_kw)
+        try:
+            out = DB.ask(query, **_ask_kw)
+        except ValueError as e:
+            # Fase 6.5: rate limit / loop breaker / gibberish dari DB -> ToolError terstruktur
+            raise ToolError(str(e))
     elif hasattr(DB, "search"):
         out = DB.search(query, top_k=k)
     elif hasattr(DB, "query"):
@@ -289,7 +302,12 @@ def taiji_feel(text: str = "", queries: list = None) -> dict:
                     status = "LOW_CONFIDENCE"
             batch.append({"query": q, "status": status, "feel_score": feel_score})
         return {"batch": batch, "count": len(batch)}
-    text = _require_text(text, "text", allow_empty=True)
+    text = _require_text(
+        text,
+        "text",
+        allow_empty=True,
+        max_len=int(os.getenv("TAIJI_MAX_QUERY_CHARS", "2000") or "2000"),
+    )
     if DB is None:
         raise ToolError("DB belum siap; periksa taiji_config.json dan log server, lalu coba lagi")
     if hasattr(DB, "feel"):

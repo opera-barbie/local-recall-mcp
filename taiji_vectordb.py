@@ -1,7 +1,7 @@
 # taiji_vectordb.py - PART 1/4
 # File kanonik. Satu-satunya tempat class dibuat.
 # MCP Server HANYA import dari sini, tidak buat ulang.
-import gzip, io, json, os, math, random, re, sys, time, zlib, shutil, threading
+import gzip, io, json, os, math, random, re, sys, time, zlib, shutil, threading, unicodedata
 from datetime import datetime, timezone
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -345,14 +345,19 @@ def _extract_links(text: str) -> list:
         return []
     out, seen = [], set()
 
-    def _push(raw):
+    def _push_target(raw):
+        """Masukkan target link ke daftar; tolak path traversal ('..' / leading '/' / '\\')."""
         t = str(raw or "").strip().lower()
-        if t and t not in seen:
+        if not t:
+            return
+        if ".." in t or t.startswith("/") or t.startswith("\\"):
+            return
+        if t not in seen:
             seen.add(t)
             out.append(t)
 
     for m in _WIKILINK_RE.finditer(text):
-        _push(m.group(1).split("|", 1)[0].split("#", 1)[0])
+        _push_target(m.group(1).split("|", 1)[0].split("#", 1)[0])
     for m in _MDLINK_RE.finditer(text):
         tgt = m.group(1).strip()
         if "://" in tgt or tgt.startswith(("mailto:", "//", "#")):
@@ -363,7 +368,7 @@ def _extract_links(text: str) -> list:
             if low.endswith(ext):
                 tgt = tgt[: -len(ext)]
                 break
-        _push(tgt)
+        _push_target(tgt)
     return out
 
 def _expand_links_enabled(config=None) -> bool:
@@ -515,7 +520,7 @@ def _trim_to_budget(text: str, limit: int) -> str:
 
 def _simhash64(text: str) -> int:
     """Simhash 64-bit ringan: crc32 token -> bit vector mayoritas (Fase 5B dedup)."""
-    words = [w.strip(".,;:!?()[]{}\"'") for w in text.lower().split()]
+    words = [w.strip(".,;:!?()[]{}\"'") for w in _norm_text(text).lower().split()]
     words = [w for w in words if w]
     if not words:
         return 0
@@ -533,6 +538,24 @@ def _simhash64(text: str) -> int:
 
 def _hamming64(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
+
+
+def _norm_text(s: str) -> str:
+    """Normalisasi teks untuk slug matching & tokenisasi: NFKC + buang zero-width
+    karakter (\\u200b-\\u200d, \\ufeff). Hindari ReDoS: linear, tanpa nested quantifier."""
+    if not isinstance(s, str):
+        return ""
+    s = unicodedata.normalize("NFKC", s)
+    # Buang zero-width / format chars tanpa regex (anti-ReDoS)
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if ch in "\u200b\u200c\u200d\ufeff":
+            continue
+        if 0x200B <= cp <= 0x200F or cp in (0xFEFF, 0xFE0F):
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 def _read_embed_marker():
@@ -646,6 +669,11 @@ class TaijiVectorDB:
         if self.prune_min_keep < 0:
             self.prune_min_keep = 50
         self._ask_count = 0  # P3: penghitung ask untuk flush periodik
+        # Fase 6.5: rate limiter & loop breaker (per-process, in-memory)
+        self._ask_timestamps = []  # epoch second timestamps pruned per window
+        self._ask_last_query = None
+        self._ask_dup_count = 0
+        self._ask_dup_window_start = None
         # P4: 1-hop subgraph expansion — default OFF (baseline MRR 0.7667 tak tersentuh);
         # env > config > default (lihat _expand_* helpers di atas)
         self.expand_links = _expand_links_enabled(c)
@@ -804,7 +832,10 @@ class TaijiVectorDB:
                 self.metas = read_json_maybe_gzip(m_path)
             else:
                 self.metas = [{}] * len(self.texts)
-            arr = np.load(v_path)
+            try:
+                arr = np.load(v_path, allow_pickle=False)
+            except Exception:
+                arr = np.load(v_path, allow_pickle=True)
             migrated = False
             # --- T2: Legacy (N, dim) -> (N, 2, dim) migration ---
             if arr.ndim == 2:
@@ -979,6 +1010,10 @@ class TaijiVectorDB:
             meta.pop("pinned", None)
         if meta.get("ephemeral") is not True:
             meta.pop("ephemeral", None)
+        # Fase 6.5: provenance origin tier — 'vault' (ingest/legacy, kanonik) atau
+        # 'agent' (tulis via taiji_learn). Default 'vault'; dihormati bila caller set eksplisit.
+        if meta.get("origin") not in ("vault", "agent"):
+            meta["origin"] = "vault"
         # P4: tepi graph 1-hop dari teks (hanya bila non-kosong; metadata.links eksplisit
         # dari caller dipertahankan bila teks sendiri tak punya link)
         if text:
@@ -1297,6 +1332,83 @@ class TaijiVectorDB:
             _log(f"[TaijiVectorDB] semantic rerank gagal ({e}) -> pakai stage-1 saja")
             return {}
 
+    # Fase 6.5: Transitive Supersedes + Cycle Guard + Origin Authority
+    def _node_in_cycle(self, start: str, adj: dict) -> bool:
+        """True bila 'start' dapat mencapai dirinya sendiri melalui adjacency (cycle)."""
+        visited = set()
+        stack = list(adj.get(start, ()))
+        while stack:
+            cur = stack.pop()
+            if cur == start:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            for nxt in adj.get(cur, ()) if cur in adj else ():
+                if nxt not in visited:
+                    stack.append(nxt)
+        return False
+
+    def _resolve_superseded(self, include_superseded=False):
+        """P1+Fase6.5: hitung set slug-key yang disuppress secara transitif oleh chunk ACTIVE.
+        slug-key = 'slug' atau 'slug#heading_path' (lowercased). BFS + visited set (anti-siklus).
+        Origin authority: chunk 'agent' TIDAK boleh suppress chunk 'vault'.
+        include_superseded=True -> set kosong (tampilkan semua)."""
+        if include_superseded:
+            return set()
+        key_to_meta = {}
+        for m in self.metas:
+            if not isinstance(m, dict) or not m:
+                continue
+            slug = str(m.get("slug") or "").strip()
+            head = str(m.get("heading_path") or "").strip()
+            key = (slug + ("#" + head if head else "")).lower()
+            if key:
+                key_to_meta[key] = m
+        # adjacency: superseder key -> set target keys (lowercased)
+        adj = {}
+        for key, m in key_to_meta.items():
+            s = m.get("supersedes")
+            targets = []
+            if isinstance(s, str):
+                targets = [s]
+            elif isinstance(s, (list, tuple)):
+                targets = list(s)
+            for t in targets:
+                t = str(t or "").strip()
+                if t:
+                    adj.setdefault(key, set()).add(t.lower())
+        suppressed = set()
+        for start in list(adj.keys()):
+            m_start = key_to_meta.get(start)
+            if not m_start or (m_start.get("status") or "active") != "active":
+                continue  # hanya chunk ACTIVE yang memulai suppress
+            # Cycle guard: jika superseder dapat mencapai dirinya sendiri melalui
+            # adjacency (A<->B atau siklus lebih panjang), jangan suppress target
+            # apa pun dari start — mencegah mutual suppression.
+            if self._node_in_cycle(start, adj):
+                continue
+            visited = set()
+            stack = list(adj.get(start, ()))
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                m_cur = key_to_meta.get(cur)
+                # Origin authority: agent tidak boleh suppress vault
+                if m_start and m_cur:
+                    if str(m_start.get("origin") or "vault") == "agent" and str(
+                        m_cur.get("origin") or "vault"
+                    ) == "vault":
+                        continue
+                suppressed.add(cur)
+                # Transitif: lanjut melalui cur meski cur deprecated (Fase6.5 requirement)
+                for nxt in adj.get(cur, ()) if cur in adj else ():
+                    if nxt not in visited:
+                        stack.append(nxt)
+        return suppressed
+
     def ask(self, query, top_k=None, feel_threshold=None, max_chars=None, include_superseded=False, expand_links=None):
         """
         Hybrid search: BM25 + vectorized Lorentz IP + bidirectional resonance.
@@ -1317,6 +1429,42 @@ class TaijiVectorDB:
         """
         self._maybe_reload()
         k = top_k or self.top_k
+        # Fase 6.5: rate limiter & loop breaker (per-process, in-memory, naikkan ValueError
+        # agar server dapat mengubahnya menjadi ToolError terstruktur).
+        _now = time.time()
+        try:
+            _rate_limit = int(os.getenv("TAIJI_RATE_LIMIT_PER_MIN", "120") or "120")
+        except (TypeError, ValueError):
+            _rate_limit = 120
+        if _rate_limit > 0:
+            self._ask_timestamps = [t for t in self._ask_timestamps if _now - t <= 60.0]
+            if len(self._ask_timestamps) >= _rate_limit:
+                raise ValueError(
+                    f"rate limit tercapai: maks {_rate_limit} ask per menit; coba lagi sebentar"
+                )
+            self._ask_timestamps.append(_now)
+        try:
+            _dup_limit = int(os.getenv("TAIJI_DUPLICATE_LOOP_LIMIT", "10") or "10")
+        except (TypeError, ValueError):
+            _dup_limit = 10
+        if _dup_limit > 0:
+            if self._ask_last_query == query:
+                if (
+                    self._ask_dup_window_start is None
+                    or _now - self._ask_dup_window_start > 5.0
+                ):
+                    self._ask_dup_window_start = _now
+                    self._ask_dup_count = 1
+                else:
+                    self._ask_dup_count += 1
+            else:
+                self._ask_last_query = query
+                self._ask_dup_window_start = _now
+                self._ask_dup_count = 1
+            if self._ask_dup_count >= _dup_limit:
+                raise ValueError(
+                    f"duplicate-query loop terdeteksi: {_dup_limit} kali ask serupa dalam 5 detik"
+                )
         if max_chars is None:
             # Default hanya bila env di-set; tanpa env = tanpa batas
             _env_mc = os.environ.get("TAIJI_MAX_CHARS", "").strip()
@@ -1324,19 +1472,8 @@ class TaijiVectorDB:
                 max_chars = int(_env_mc)
         if not self.vectors:
             return []
-        # P1: kumpulkan slug yang disupersede chunk AKTIF lain — chunk deprecated TIDAK
-        # boleh men-suppress penerusnya (hanya chunk active yang men-suppress).
-        superseded_slugs = set()
-        if not include_superseded:
-            for m in self.metas:
-                if not m or (m.get("status") or "active") != "active":
-                    continue
-                s = m.get("supersedes")
-                if isinstance(s, str):
-                    if s.strip():
-                        superseded_slugs.add(s.strip())
-                elif isinstance(s, (list, tuple)):
-                    superseded_slugs.update(str(x).strip() for x in s if str(x).strip())
+        # P1+Fase6.5: slug-key yang disuppress (transitif + cycle guard + origin authority).
+        superseded_slugs = self._resolve_superseded(include_superseded)
         t_ask = time.perf_counter()
         
         # T1: Rebuild BM25 if dirty
@@ -1414,9 +1551,18 @@ class TaijiVectorDB:
         # Aktif HANYA bila BM25 lemah (bm25_max < 7.5; golden set min 7.91 -> gate aman)
         # dan fastembed terpasang. Tanpa marker, tanpa reembed.py, tanpa JL projection.
         bm25_max = float(bm25_scores.max()) if len(bm25_scores) else 0.0
+        # Fase 6.5: Gibberish Early-Reject (anti-DoS) — jangan panggil fastembed ONNX
+        # untuk query sampah yang tak akan pernah bermakna.
+        _alnum = sum(1 for ch in query if ch.isalnum())
+        _cos_max = float(cos_scores.max()) if len(cos_scores) else 0.0
+        try:
+            _rerank_min_cos = float(CFG.get("rerank_min_cos", 0.05))
+        except (TypeError, ValueError):
+            _rerank_min_cos = 0.05
+        _skip_sem = (_alnum < 2) or (bm25_max <= 0.0 and _cos_max < _rerank_min_cos)
         t_sem = time.perf_counter()
         sem_bonus = {}
-        if _semantic_enabled() and bm25_max < BM25_WEAK_MAX:
+        if _semantic_enabled() and bm25_max < BM25_WEAK_MAX and not _skip_sem:
             sem_bonus = self._sem_rerank(query, shortlist)
         sem_ms = (time.perf_counter() - t_sem) * 1000.0
         
@@ -1489,7 +1635,8 @@ class TaijiVectorDB:
             if not include_superseded:
                 if (meta.get("status") or "active") == "deprecated":
                     continue
-                if slug and slug in superseded_slugs:
+                slug_key = (slug + ("#" + heading if heading else "")).lower()
+                if slug and (slug.lower() in superseded_slugs or slug_key in superseded_slugs):
                     continue
             if slug and heading:
                 src_key = (slug, heading)
@@ -1527,6 +1674,7 @@ class TaijiVectorDB:
                 "kind": meta.get("kind") or "doc",
                 # P1: status per hasil — legacy tanpa status -> 'active'
                 "status": meta.get("status") or "active",
+                "origin": meta.get("origin") or "vault",
                 "age_days": self._age_days(meta.get("created_at")),
                 # Fase 5B: True bila teks dipotong oleh max_chars (budget habis -> berhenti)
                 "truncated": truncated,
@@ -1613,7 +1761,10 @@ class TaijiVectorDB:
                             if not include_superseded:
                                 if (nb_meta.get("status") or "active") == "deprecated":
                                     continue
-                                if str(nb_meta.get("slug") or "").strip().lower() in sup_low:
+                                nb_slug = str(nb_meta.get("slug") or "").strip().lower()
+                                nb_head = str(nb_meta.get("heading_path") or "").strip()
+                                nb_slug_key = (nb_slug + ("#" + nb_head if nb_head else ""))
+                                if nb_slug and (nb_slug in sup_low or nb_slug_key in sup_low):
                                     continue
                             # Anti-query-drift: tetangga wajib relevan terhadap QUERY ASLI
                             # (cos >= ambang ATAU bm25 > 0) — bukan terhadap teksnya sendiri
@@ -1675,6 +1826,7 @@ class TaijiVectorDB:
                         "created_at": nb_meta.get("created_at"),
                         "kind": nb_meta.get("kind") or "doc",
                         "status": nb_meta.get("status") or "active",
+                        "origin": nb_meta.get("origin") or "vault",
                         "age_days": self._age_days(nb_meta.get("created_at")),
                         "truncated": truncated,
                         # P4: induk ekspansi = slug seed bila ada, else indeks seed
