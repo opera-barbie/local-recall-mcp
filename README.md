@@ -77,11 +77,13 @@ python -c "from taiji_vectordb import TaijiVectorDB; db=TaijiVectorDB(); db.lear
 
 | Tool | Input | Output | Status Rules |
 |------|-------|--------|--------------|
-| `taiji_ask` | `query` (str), `top_k` (1-20), `feel_threshold` (0-1), `max_chars` | `status`, `next_action`, `results[]` with `text`, `score`, `resonance`, `feel_score`, `created_at`, `kind`, `age_days`, `metadata` | `MATCH_FOUND` (resonance≤0.78 & score≥0.020) → cite & answer; `LOW_CONFIDENCE` (0.78<res≤0.83 or 0.018≤score<0.020) → hint only, verify source; `NO_CONFIDENT_MATCH` (res>0.83 or score<0.018) → DO NOT use chunks, fall back |
+| `taiji_ask` | `query` (str), `top_k` (1-20), `feel_threshold` (0-1), `max_chars`, `expand_links` (bool, opt-in) | `status`, `next_action`, `results[]` with `text`, `score`, `resonance`, `feel_score`, `created_at`, `kind`, `age_days`, `metadata` | `MATCH_FOUND` (resonance≤0.78 & score≥0.020) → cite & answer; `LOW_CONFIDENCE` (0.78<res≤0.83 or 0.018≤score<0.020) → hint only, verify source; `NO_CONFIDENT_MATCH` (res>0.83 or score<0.018) → DO NOT use chunks, fall back |
 | `taiji_feel` | `text` (str) or `queries` (str[], max 10) | `feel_score` / per-query `status` + `feel_score` | Same thresholds as `taiji_ask`; lightweight existence check without chunk text |
 | `taiji_learn` | `text` (str), `metadata` (dict with `slug`, `kind`, `pinned`, `ephemeral`) | `stored`, `n`, `dim` | Auto-stamps `created_at` (UTC ISO-8601) & `kind` (`doc`/`note`/`solution`); lifecycle: `doc`/`solution` = **immortal canon** (never pruned), `note` = prunable unless `pinned: true`; optional `pinned`/`ephemeral` flags; disabled when `TAIJI_READ_ONLY=1` |
 | `taiji_reload` | — | `reloaded`, `n`, `dim` | Reload index from `TAIJI_DATA_DIR` into RAM after external ingest |
 | `taiji_prune` | `min_forget_score` (float ≥ 0), `limit` (1-200), `dry_run` (bool, default `true`) | `dry_run`, `min_keep_effective`, `active_before`/`active_after`, `protected`, `candidates_total`, `selected`, `marked`, `items[]`, `ref_dt` | **P3 housekeeping (reversible)**: marks least-valuable active chunks `deprecated` via an **activity-relative clock** (a dormant vault never mass-forgets). **Immortal canon never touched**: `pinned=true`, `kind=doc`/`solution` (unless `ephemeral`), `usage ≥ 3` — only unused `note`/`ephemeral` working chunks are eligible; safety floor `min_keep` (default 50). `dry_run=true` preview works even under `TAIJI_READ_ONLY=1` |
+
+> **P4 optional**: `taiji_ask(expand_links=True)` menambah konteks 1-hop `[[wikilink]]`/slug dari seed `MATCH_FOUND` (default OFF via `TAIJI_EXPAND_LINKS`; fail-safe anti-zombie, fan-effect, anti-query-drift, budget `max_chars × 0.30`; hasil ekspansi di tail dengan `expanded_from`).
 
 ---
 

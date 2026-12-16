@@ -1,7 +1,7 @@
 # taiji_vectordb.py - PART 1/4
 # File kanonik. Satu-satunya tempat class dibuat.
 # MCP Server HANYA import dari sini, tidak buat ulang.
-import gzip, io, json, os, math, random, sys, time, zlib, shutil, threading
+import gzip, io, json, os, math, random, re, sys, time, zlib, shutil, threading
 from datetime import datetime, timezone
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -332,6 +332,115 @@ def _protect_usage_min(config=None):
         val = 3.0
     return int(val)
 
+# --- P4: 1-hop subgraph expansion (MemORAI fail-safe, arXiv:2605.01386) ---
+_WIKILINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+_MDLINK_RE = re.compile(r"(?<!!)\[[^\[\]]*\]\(([^)\s]+)\)")
+
+def _extract_links(text: str) -> list:
+    """Ekstrak tepi graph 1-hop dari teks chunk — deterministik, urutan kemunculan.
+    [[target|alias#heading]] -> target (alias & heading dibuang); link markdown relatif
+    [label](target.md) -> stem tanpa ekstensi (.md/.markdown/.mdx); URL absolut, mailto,
+    dan anchor murni dilewati. Normalisasi lower+strip, dedup mempertahankan urutan."""
+    if not text or not isinstance(text, str):
+        return []
+    out, seen = [], set()
+
+    def _push(raw):
+        t = str(raw or "").strip().lower()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+
+    for m in _WIKILINK_RE.finditer(text):
+        _push(m.group(1).split("|", 1)[0].split("#", 1)[0])
+    for m in _MDLINK_RE.finditer(text):
+        tgt = m.group(1).strip()
+        if "://" in tgt or tgt.startswith(("mailto:", "//", "#")):
+            continue
+        tgt = tgt.split("#", 1)[0].strip()
+        low = tgt.lower()
+        for ext in (".md", ".markdown", ".mdx"):
+            if low.endswith(ext):
+                tgt = tgt[: -len(ext)]
+                break
+        _push(tgt)
+    return out
+
+def _expand_links_enabled(config=None) -> bool:
+    """P4: gerbang ekspansi 1-hop — default False (baseline MRR 0.7667 utuh).
+    Prioritas: env TAIJI_EXPAND_LINKS > config expand_links > False."""
+    env = os.environ.get("TAIJI_EXPAND_LINKS", "").strip().lower()
+    if env:
+        return env in ("1", "true", "yes", "on")
+    src = dict(CFG)
+    if config:
+        src.update(config)
+    return bool(src.get("expand_links", False))
+
+def _expand_max_neighbors(config=None) -> int:
+    """P4: maks chunk tetangga 1-hop yang di-append — default 2.
+    env TAIJI_EXPAND_MAX_NEIGHBORS > config > 2; tak-valid/negatif -> 2 (0 = ekspansi off)."""
+    val = None
+    env = os.environ.get("TAIJI_EXPAND_MAX_NEIGHBORS", "").strip()
+    if env:
+        try:
+            val = int(float(env))
+        except ValueError:
+            _log(f"[Taiji] TAIJI_EXPAND_MAX_NEIGHBORS tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = int(src.get("expand_max_neighbors", 2))
+        except (TypeError, ValueError):
+            val = 2
+    return val if val >= 0 else 2
+
+def _expand_min_cos(config=None) -> float:
+    """P4: ambang relevansi cosine tetangga terhadap query ASLI — default 0.10.
+    env TAIJI_EXPAND_MIN_COS > config > 0.10; tak-valid/negatif -> 0.10."""
+    val = None
+    env = os.environ.get("TAIJI_EXPAND_MIN_COS", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_EXPAND_MIN_COS tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("expand_min_cos", 0.10))
+        except (TypeError, ValueError):
+            val = 0.10
+    if not (val >= 0.0):  # negatif / NaN -> default aman
+        val = 0.10
+    return val
+
+def _expand_budget_ratio(config=None) -> float:
+    """P4: porsi max_chars yang boleh dipakai ekspansi — default 0.30.
+    env TAIJI_EXPAND_BUDGET_RATIO > config > 0.30; tak-valid di luar [0,1] -> 0.30."""
+    val = None
+    env = os.environ.get("TAIJI_EXPAND_BUDGET_RATIO", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_EXPAND_BUDGET_RATIO tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("expand_budget_ratio", 0.30))
+        except (TypeError, ValueError):
+            val = 0.30
+    if not (0.0 <= val <= 1.0):  # NaN / negatif / >1 -> default aman
+        val = 0.30
+    return val
+
 # --- BACKEND EMBEDDING: fastembed (semantic, ONNX tanpa torch) vs hash-crc32 (legacy) ---
 # PLAN §2.3: all-MiniLM-L6-v2 (384-dim) via fastembed; overlay TAIJI_EMBEDDING_MODEL untuk model lain.
 # Marker embedding.json di DATA_DIR mencatat backend yang membangun vectors.npy
@@ -537,6 +646,12 @@ class TaijiVectorDB:
         if self.prune_min_keep < 0:
             self.prune_min_keep = 50
         self._ask_count = 0  # P3: penghitung ask untuk flush periodik
+        # P4: 1-hop subgraph expansion — default OFF (baseline MRR 0.7667 tak tersentuh);
+        # env > config > default (lihat _expand_* helpers di atas)
+        self.expand_links = _expand_links_enabled(c)
+        self.expand_max_neighbors = _expand_max_neighbors(c)
+        self.expand_min_cos = _expand_min_cos(c)
+        self.expand_budget_ratio = _expand_budget_ratio(c)
         self.texts = []
         self.vectors = []  # shape (N, 2, dim): [f0_explicate, f_deep_implicate]
         self.metas = []
@@ -821,11 +936,14 @@ class TaijiVectorDB:
     _STATUS = ("active", "deprecated")
 
     @staticmethod
-    def _provenance(metadata):
+    def _provenance(metadata, text=None):
         """Salinan metadata + created_at (UTC ISO-8601, hanya bila absen) & kind (default 'doc').
         Chunk legacy tanpa field ini tetap valid (dibaca sebagai None/'doc').
         P1: normalisasi status ('active'|'deprecated', tak-valid -> 'active') dan
-        supersedes (str | list[str] -> list[str] stripped non-kosong; kosong -> dihapus)."""
+        supersedes (str | list[str] -> list[str] stripped non-kosong; kosong -> dihapus).
+        P4: bila text diberikan dan mengandung [[wikilink]]/link markdown relatif, simpan
+        meta['links'] (lowercased, dedup urut) sebagai tepi graph 1-hop — teks chunk adalah
+        SSOT link; chunk legacy tanpa 'links' di-resolve on-the-fly saat expand."""
         meta = dict(metadata or {})
         if not meta.get("created_at"):
             meta["created_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -861,6 +979,12 @@ class TaijiVectorDB:
             meta.pop("pinned", None)
         if meta.get("ephemeral") is not True:
             meta.pop("ephemeral", None)
+        # P4: tepi graph 1-hop dari teks (hanya bila non-kosong; metadata.links eksplisit
+        # dari caller dipertahankan bila teks sendiri tak punya link)
+        if text:
+            _links = _extract_links(text)
+            if _links:
+                meta["links"] = _links
         return meta
 
     @staticmethod
@@ -883,7 +1007,7 @@ class TaijiVectorDB:
         re-reasoning; allowed kinds: doc (default) | note | solution. created_at is auto-stamped (UTC ISO-8601).
         Disabled when TAIJI_READ_ONLY=1."""
         v = self._encode(text)
-        meta = self._provenance(metadata)  # Fase 5A: created_at + kind otomatis
+        meta = self._provenance(metadata, text)  # Fase 5A: created_at + kind; P4: links dari teks
         self.texts.append(text)
         self.vectors.append(v)
         self.metas.append(meta)
@@ -1173,7 +1297,7 @@ class TaijiVectorDB:
             _log(f"[TaijiVectorDB] semantic rerank gagal ({e}) -> pakai stage-1 saja")
             return {}
 
-    def ask(self, query, top_k=None, feel_threshold=None, max_chars=None, include_superseded=False):
+    def ask(self, query, top_k=None, feel_threshold=None, max_chars=None, include_superseded=False, expand_links=None):
         """
         Hybrid search: BM25 + vectorized Lorentz IP + bidirectional resonance.
         feel_threshold: filter results with resonance < threshold (default None = no gate).
@@ -1182,6 +1306,14 @@ class TaijiVectorDB:
         include_superseded: P1 — True = tampilkan juga chunk status='deprecated' dan chunk
         yang disupersede chunk AKTIF lain (default False = sembunyikan keduanya; chunk legacy
         tanpa status/supersedes selalu diperlakukan 'active').
+        expand_links: P4 — None = ikut config/env (default OFF); True = ekspansi konteks
+        1-hop [[wikilink]]/slug dari seed MATCH_FOUND (res<=0.78 & score>=0.020) dengan 4
+        fail-safe: anti-zombie (deprecated/superseded diblokir), fan-effect (skor kandidat
+        = combined x seed_score/len(links) — halaman hub/MOC terdilusi alami), anti-
+        query-drift (tetangga wajib cos>=expand_min_cos ATAU bm25>0 terhadap query asli;
+        1 chunk terbaik per slug target), budget/dedup (append-only tak pernah mendisplasi
+        seed primer; cap min(sisa, max_chars*ratio); simhash hamming<=3). Hasil ekspansi
+        di-append di tail dengan field 'expanded_from'.
         """
         self._maybe_reload()
         k = top_k or self.top_k
@@ -1418,10 +1550,144 @@ class TaijiVectorDB:
             top_bm25 = float(bm25_scores[top_idx]) if top_idx < len(bm25_scores) else 0.0
             if all_high_res and top_bm25 <= 0.0:
                 return []
+        # P4: 1-hop subgraph expansion (MemORAI fail-safe, arXiv:2605.01386) — hanya SETELAH
+        # top-k primer terpilih & top seed MATCH_FOUND (res<=0.78 & score>=0.020); append-only
+        # di tail (tak pernah mendisplasi seed primer), murni baca (nol I/O, nol API LLM).
+        if expand_links is None:
+            expand_links = self.expand_links
+        if expand_links and out:
+            _top = out[0]
+            if _top["resonance"] <= 0.78 and _top["score"] >= 0.020:
+                # Skor per idx: shortlist memakai nilai persis loop primer; kandidat link di
+                # luar shortlist RRF dihitung ulang dengan formula dasar yang sama (deterministik)
+                sc_map = {i: (c, r, d) for i, c, r, d in scored}
+
+                def _exp_score(i):
+                    if i in sc_map:
+                        return sc_map[i]
+                    m = self.metas[i] if i < len(self.metas) else {}
+                    v = self.vectors[i]
+                    d1 = _poincare_dist(q_f0, v[1])
+                    d2 = _poincare_dist(v[0], q_f_deep)
+                    res = _relative_resonance(d1, d2)
+                    comb = (rrf_scores.get(i, 0.0) * self._heading_boost(m, query_terms)
+                            * (1.0 / (1.0 + 0.05 * res)))
+                    if sem_bonus:
+                        comb *= 1.0 + SEM_ALPHA * sem_bonus.get(i, 0.0)
+                    if self.freshness_alpha > 0.0:
+                        age = self._age_days(m.get("created_at"))
+                        if age is not None:
+                            comb /= (1.0 + self.freshness_alpha * age)
+                    if self.usage_boost_alpha > 0.0:
+                        _uc = m.get("usage_count", 0)
+                        if isinstance(_uc, bool) or not isinstance(_uc, int) or _uc < 0:
+                            _uc = 0
+                        comb *= 1.0 + self.usage_boost_alpha * math.log1p(_uc)
+                    return comb, res, 0.5 * (d1 + d2)
+
+                slug_map = {}
+                for _i, _m in enumerate(self.metas):
+                    _s = str((_m or {}).get("slug") or "").strip().lower()
+                    if _s:
+                        slug_map.setdefault(_s, []).append(_i)
+                sup_low = {str(s).strip().lower() for s in superseded_slugs}
+                primary_idx = {r["index"] for r in out}
+                # Kumpulkan kandidat dari SEMUA seed primer: maks 1 chunk terbaik per target
+                # link; skor kandidat = combined(tetangga) × fan (seed_score/len(seed_links))
+                best = {}
+                for seed in out:
+                    s_idx = seed["index"]
+                    s_meta = seed.get("metadata") if isinstance(seed.get("metadata"), dict) else {}
+                    s_links = s_meta.get("links") or _extract_links(
+                        self.texts[s_idx] if 0 <= s_idx < len(self.texts) else "")
+                    if not s_links:
+                        continue
+                    s_score = sc_map.get(s_idx, (float(seed["score"]), 0.0, 0.0))[0]
+                    fan = s_score / max(len(s_links), 1)  # anti-hub: link MOC terdilusi alami
+                    for tgt in s_links:
+                        for nb in slug_map.get(str(tgt), ()):
+                            if nb == s_idx or nb in primary_idx:
+                                continue
+                            nb_meta = self.metas[nb] if nb < len(self.metas) else {}
+                            # Anti-zombie: chunk mati/usang tak pernah jadi konteks segar
+                            if not include_superseded:
+                                if (nb_meta.get("status") or "active") == "deprecated":
+                                    continue
+                                if str(nb_meta.get("slug") or "").strip().lower() in sup_low:
+                                    continue
+                            # Anti-query-drift: tetangga wajib relevan terhadap QUERY ASLI
+                            # (cos >= ambang ATAU bm25 > 0) — bukan terhadap teksnya sendiri
+                            if not (float(cos_scores[nb]) >= self.expand_min_cos
+                                    or float(bm25_scores[nb]) > 0.0):
+                                continue
+                            comb_n, res_n, dep_n = _exp_score(nb)
+                            cand = comb_n * fan
+                            prev = best.get(tgt)
+                            if prev is None or cand > prev[0]:
+                                best[tgt] = (cand, nb, seed, res_n, dep_n)
+                # Budget ekspansi: min(sisa budget primer, porsi ratio) bila max_chars aktif
+                exp_added, exp_chars = 0, 0
+                exp_cap = None
+                if max_chars is not None:
+                    exp_cap = min(max_chars - used_chars,
+                                  int(max_chars * self.expand_budget_ratio))
+                # Ranking deterministik: skor kandidat turun, tie-break indeks naik
+                for cand, nb, seed, res_n, dep_n in sorted(
+                        best.values(), key=lambda x: (-x[0], x[1])):
+                    if exp_added >= self.expand_max_neighbors:
+                        break
+                    if exp_cap is not None and exp_cap <= 0:
+                        break
+                    nb_meta = self.metas[nb] if nb < len(self.metas) else {}
+                    nb_text = self.texts[nb] if nb < len(self.texts) else ""
+                    if not nb_text:
+                        continue
+                    nb_slug = str(nb_meta.get("slug") or "")
+                    nb_head = str(nb_meta.get("heading_path") or "")
+                    # Dedup sama dgn loop primer: source+heading & simhash hamming <= 3
+                    if nb_slug and nb_head and (nb_slug, nb_head) in seen_src:
+                        continue
+                    sh = _simhash64(nb_text)
+                    if any(_hamming64(sh, h) <= 3 for h in seen_hash):
+                        continue
+                    text, truncated = nb_text, False
+                    if exp_cap is not None:
+                        room = exp_cap - exp_chars
+                        if room <= 0:
+                            break
+                        if len(text) > room:
+                            text = _trim_to_budget(text, room)
+                            if not text:
+                                break
+                            truncated = True
+                    if nb_slug and nb_head:
+                        seen_src.add((nb_slug, nb_head))
+                    seen_hash.add(sh)
+                    exp_chars += len(text)
+                    exp_added += 1
+                    s_meta = seed.get("metadata") if isinstance(seed.get("metadata"), dict) else {}
+                    item = {
+                        "text": text,
+                        "resonance": round(res_n, 4),
+                        "depth_score": round(dep_n, 4),
+                        "score": round(cand, 4),
+                        "index": nb,
+                        "created_at": nb_meta.get("created_at"),
+                        "kind": nb_meta.get("kind") or "doc",
+                        "status": nb_meta.get("status") or "active",
+                        "age_days": self._age_days(nb_meta.get("created_at")),
+                        "truncated": truncated,
+                        # P4: induk ekspansi = slug seed bila ada, else indeks seed
+                        "expanded_from": str(s_meta.get("slug") or "") or str(seed.get("index")),
+                        "metadata": nb_meta,
+                    }
+                    if hyp_sim is not None and _debug_enabled():
+                        item["hyp_score"] = round(float(hyp_sim[nb]), 4)
+                    out.append(item)
         # P3: tracking akses IN-MEMORY hanya untuk chunk yang benar-benar dikembalikan —
         # tanpa _save() per ask (lihat flush periodik di atas; read-only aman: nol tulis disk)
         _now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        for r in out[:k]:
+        for r in out:
             m = r.get("metadata")
             if isinstance(m, dict):
                 try:
@@ -1437,7 +1703,9 @@ class TaijiVectorDB:
                 and self._ask_count % self.access_flush_every == 0
                 and not _read_only_enabled()):
             self._save()
-        return out[:k]
+        # P4: return out (bukan out[:k]) — loop primer sudah cap di k; ekspansi menambah
+        # item di tail (total bisa k + expand_max_neighbors); ekspansi OFF = identik lama
+        return out
     def search(self, query, top_k=None):
         return self.ask(query, top_k)
     def query(self, query, top_k=None):

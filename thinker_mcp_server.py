@@ -180,11 +180,12 @@ def taiji_learn(text: str, metadata: dict = None) -> dict:
     return res
 
 @mcp.tool()
-def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_chars: int = None, include_superseded: bool = False) -> dict:
+def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_chars: int = None, include_superseded: bool = False, expand_links: bool = None) -> dict:
     """Primary vault/corpus search (NOT personal user facts - use gbrain; skip if answer is in active workspace files). Stage-1 (BM25x2+cosine_f0) auto-triggers multilingual reranker when bm25_max<7.5. Obey status: MATCH_FOUND (resonance<=0.78, score>=0.020) -> cite & answer; LOW_CONFIDENCE (0.78<resonance<=0.83 or 0.018<=score<0.020) -> hint only, verify source; NO_CONFIDENT_MATCH (resonance>0.83 or score<0.018) -> DO NOT use chunks, state absence and fall back.
     feel_threshold: optional 0.0-1.0 - gate query-level (tolak semua bila semua resonance > threshold dan BM25 puncak <= 0).
     max_chars: optional total char budget across returned chunks (default env TAIJI_MAX_CHARS, else 4500); trimmed at word/sentence boundary, 'truncated': true marks a cut chunk.
-    include_superseded: optional bool (default false) - P1 deterministic freshness: false = sembunyikan chunk status='deprecated' dan chunk lama yang disupersede chunk aktif (supersedes); true = tampilkan semua. Chunk legacy tanpa field tetap tampil sebagai 'active'."""
+    include_superseded: optional bool (default false) - P1 deterministic freshness: false = sembunyikan chunk status='deprecated' dan chunk lama yang disupersede chunk aktif (supersedes); true = tampilkan semua. Chunk legacy tanpa field tetap tampil sebagai 'active'.
+    expand_links: optional bool (default None = ikut env/CFG, OFF) - P4 1-hop [[wikilink]]/slug context expansion dari seed MATCH_FOUND dengan fail-safe anti-zombie / fan-effect / anti-query-drift / budget; hasil ekspansi di tail dengan 'expanded_from'."""
     query = _require_text(query, "query")
     t0 = time.perf_counter()
     if top_k is None:
@@ -217,6 +218,9 @@ def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_char
     # P1: include_superseded harus bool murni
     if not isinstance(include_superseded, bool):
         raise ToolError(f"include_superseded harus bool, diterima {include_superseded!r}; contoh: include_superseded=False")
+    # P4: expand_links harus bool murni atau None (None = ikut env/CFG, default OFF)
+    if expand_links is not None and not isinstance(expand_links, bool):
+        raise ToolError(f"expand_links harus bool atau None, diterima {expand_links!r}; contoh: expand_links=True")
     if DB is None:
         raise ToolError("DB belum siap; periksa taiji_config.json dan log server, lalu coba lagi")
     if hasattr(DB, "ask"):
@@ -226,6 +230,13 @@ def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_char
         try:
             if "include_superseded" in inspect.signature(DB.ask).parameters:
                 _ask_kw["include_superseded"] = include_superseded
+        except (TypeError, ValueError):
+            pass
+        # P4: forward expand_links hanya bila signature DB.ask mendukung
+        # (stub/custom DB tanpa parameter itu tetap jalan tanpa error)
+        try:
+            if "expand_links" in inspect.signature(DB.ask).parameters:
+                _ask_kw["expand_links"] = expand_links
         except (TypeError, ValueError):
             pass
         out = DB.ask(query, **_ask_kw)
