@@ -42,13 +42,4 @@ py-modules = [
     "taiji_vectordb",
     "thinker_mcp_server",
     "hardware_probe",
-    "evaluate",
-    "run_checks",
-    "test_server",
 ]
-
-[tool.local-recall-mcp]
-# Single verification gate: python run_checks.py
-gate = "python evaluate.py --gate"
-contract = "python test_server.py --verbose"
-reranker = "python tests/test_semantic_rerank.py"

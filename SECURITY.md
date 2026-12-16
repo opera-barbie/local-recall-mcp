@@ -34,11 +34,8 @@ Set `TAIJI_READ_ONLY=1` (also accepts `true`/`yes`) to disable `taiji_learn`.
 The server operates in a write-disabled, query-only mode. Use this for
 deployments where the index must not be modified.
 
-### CI security
+### Security practices
 
-- CI workflows trigger only on `push` and `pull_request` — **never**
-  `pull_request_target` (which can leak secrets from forked PRs).
-- CI permissions are minimal: `contents: read`.
 - No auto-execution of untrusted issue or PR text.
 - No hardcoded GitHub usernames in CODEOWNERS (the owner's handle is requested
   before CODEOWNERS is written).

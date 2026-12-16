@@ -1,8 +1,0 @@
-{"query": "how to start using taiji", "gold": ["getting-started"]}
-{"query": "markdown heading levels", "gold": ["markdown-basics"]}
-{"query": "single responsibility principle", "gold": ["software-architecture"]}
-{"query": "git commit message guidelines", "gold": ["version-control"]}
-{"query": "test pyramid unit integration e2e", "gold": ["testing-best-practices"]}
-{"query": "documentation structure and audience", "gold": ["documentation-writing"]}
-{"query": "code review security checklist", "gold": ["code-review-guide"]}
-{"query": "taiji repository file layout", "gold": ["project-structure"]}

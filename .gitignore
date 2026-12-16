@@ -1,12 +1,12 @@
 # ============================================================================
-# Taiji — .gitignore (strict allowlist for GitHub clean release)
+# local-recall-mcp — .gitignore (strict allowlist for GitHub clean release)
 #
 # Local/private/experimental artifacts are EXCLUDED from Git but KEPT on disk,
 # so the live MCP server and daily local sync scripts keep running untouched.
-# Nothing listed here is deleted from C:\Thinker.
+# Nothing listed here is deleted from the local project directory.
 #
-# Philosophy: only source code, public docs, examples, and CI config go to
-# GitHub. Personal data, private golden sets, auto-generated config, and
+# Philosophy: only the MCP package source and public docs go to GitHub.
+# Tests, evaluation gates, private data, auto-generated config, and
 # experimental scratch scripts never leave this machine.
 # ============================================================================
 
@@ -28,48 +28,32 @@ data_bak_v2_ingest/
 data_bak_v3/
 data_dim256_bak/
 
-# --- Private golden sets (real user queries) — excluded; public example only ---
-golden_set.jsonl
-tests/golden_set.jsonl
+# --- Local-only test & evaluation suite (kept on disk, not part of the package) ---
+tests/
+examples/
+evaluate.py
+run_checks.py
+test_server.py
+.github/workflows/
+
+# --- Private golden sets (real user queries) — never published ---
 *.jsonl
-!examples/golden_set.example.jsonl
 
-# --- Local-only documentation (not for public release) ---
-docs/
-
-# --- Experimental / scratch / personal scripts (not for public release) ---
-reembed.py
-tests/run_taiji_bench.py
-tests/rechunk_vault_v4.py
-tests/ingest_vault.py
-tests/test_semantic.py
-tests/analyze_benchmark.py
-tests/bench_gbrain.py
-tests/build_benchmark.py
-tests/check_chunks.py
-tests/chunk_vault.py
-tests/rechunk_vault.py
-tests/rechunk_vault_v3.py
-tests/rechunk_vault_v3b.py
-tests/smoke_mcp.py
-tests/thinker_mcp_server.py.bak-20261215
-
-# --- Benchmark / analysis outputs ---
-tests/benchmark_report.json
-tests/benchmark_report.md
-tests/results_gbrain.json
-tests/results_taiji.json
-
-# --- Test data directories (local-only experiment data) ---
+# --- Local test data directories (kept on disk, not part of the package) ---
 test_b1_load/
 test_bidir/
 test_final/
 test_final2/
 test_legacy/
 
-# --- Cache files ---
-.rechunk_v4_cache.json
-tests/.rechunk_v4_cache.json
+# --- Local-only documentation (not for public release) ---
+docs/
+
+# --- Experimental / scratch / personal scripts (not for public release) ---
+reembed.py
+
+# --- Tooling / IDE local state ---
+.serena/
 
 # --- Backups, logs, outputs ---
 *.bak*

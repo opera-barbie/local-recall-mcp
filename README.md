@@ -2,7 +2,6 @@
 
 Local-first, zero-GPU memory MCP server for AI agents — hybrid BM25, Poincaré hyperbolic folding, and Bohm's Implicate Order.
 
-[![CI](https://github.com/opera-barbie/local-recall-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/opera-barbie/local-recall-mcp/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io/)
@@ -26,11 +25,8 @@ pip install -e .
 # 2. Generate config (auto on first run — dim/depth tuned to your machine)
 python hardware_probe.py
 
-# 3. Index example docs (optional — 8 neutral .md files)
-python -c "from taiji_vectordb import TaijiVectorDB; import os, glob; db=TaijiVectorDB(); [db.learn(open(f).read()) for f in glob.glob('examples/*.md')]; print(f'Indexed {len(db.texts)} docs')"
-
-# 4. Verify (must exit 0)
-python run_checks.py
+# 3. Index your first doc (optional smoke test)
+python -c "from taiji_vectordb import TaijiVectorDB; db=TaijiVectorDB(); db.learn('hello local recall'); print(f'Indexed {len(db.texts)} docs')"
 ```
 
 ### MCP Client Config
@@ -88,20 +84,6 @@ python run_checks.py
 
 ---
 
-## Verified Benchmarks
-
-| Metric | Value | Gate Threshold |
-|--------|-------|----------------|
-| Recall@3 | **0.7750** | ≥ 0.35 |
-| MRR | **0.7833** | ≥ 0.75 |
-| nDCG@3 | **0.7192** | ≥ 0.40 |
-
-Measured on a **20-query domain evaluation set** (604+ chunks, `TAIJI_EMBEDDING=hash`) via `python evaluate.py --gate`.  
-Separate from the minimal `examples/golden_set.example.jsonl` CI smoke corpus.  
-All 7 verification steps pass: `python run_checks.py` exits 0.
-
----
-
 ## Architecture & Origin
 
 **David Bohm's Implicate/Explicate Order** — every fold (vector) contains the whole; the explicate (cosine f0) unfolds from the implicate (deep Poincaré folds).  
@@ -128,23 +110,10 @@ Internal engine files retain `taiji_*` names for stability; public brand is **lo
 
 ---
 
-## Quickstart with Examples
-
-```bash
-pip install -e .
-python hardware_probe.py
-python evaluate.py --gate --golden examples/golden_set.example.jsonl
-python run_checks.py
-```
-
----
-
 ## Security
 
-- CI triggers on `push` + `pull_request` only (never `pull_request_target`).
-- Minimal permissions: `contents: read`.
-- No auto-execution of untrusted issue/PR text.
 - Offline-first: zero outbound network calls in core.
+- No auto-execution of untrusted issue/PR text.
 - `TAIJI_READ_ONLY=1` guarantees write-disabled operation.
 
 See [`SECURITY.md`](SECURITY.md) for vulnerability reporting.

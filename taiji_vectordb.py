@@ -695,7 +695,7 @@ class TaijiVectorDB:
         self._maybe_reload()
         k = top_k or self.top_k
         if max_chars is None:
-            # Default hanya bila env di-set; tanpa env = tanpa batas (gate evaluate.py aman)
+            # Default hanya bila env di-set; tanpa env = tanpa batas
             _env_mc = os.environ.get("TAIJI_MAX_CHARS", "").strip()
             if _env_mc.isdigit() and int(_env_mc) > 0:
                 max_chars = int(_env_mc)

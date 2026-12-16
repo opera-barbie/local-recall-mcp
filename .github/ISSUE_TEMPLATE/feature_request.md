@@ -25,17 +25,6 @@ be achieved through the existing 4 tools or via the Python API.
 Does this feature require any outbound network call, external API key, or
 cloud service? If yes, it cannot be added to core without a design review.
 
-## Before/after evaluation
-
-If this affects retrieval ranking, include:
-
-```
-Before: Recall@3=X, MRR=Y, nDCG@3=Z
-After:  Recall@3=A, MRR=B, nDCG@3=C
-```
-
-Run `python evaluate.py --gate` before and after.
-
 ## Additional context
 
 Add any other context, references, or examples here.
