@@ -196,6 +196,142 @@ def _hyp_fusion_weight(config=None):
         val = 0.0
     return val
 
+# --- P3: Retrieval-Driven Reconsolidation & Adaptive Forgetting (arXiv:2609.16053 / 2606.12945) ---
+_FORGET_KIND_WEIGHTS = {"solution": 1.0, "note": 0.5, "doc": 0.2}
+
+def _parse_dt(val):
+    """ISO-8601 (termasuk akhiran 'Z') -> datetime aware-UTC; kosong/tak-terbaca -> None.
+    String tanpa offset (legacy) dianggap UTC."""
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+def _read_only_enabled() -> bool:
+    """P3 defence-in-depth: TAIJI_READ_ONLY dibaca langsung di lapis DB (pola sama dgn server)."""
+    return os.getenv("TAIJI_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+def _usage_boost_alpha(config=None):
+    """P3: boost pemakaian — combined *= (1 + alpha * log1p(usage_count)).
+    Default 0.0 (OFF): golden set & determinism query-identik antar-panggilan terjamin.
+    Prioritas: env TAIJI_USAGE_BOOST_ALPHA > config usage_boost_alpha > 0.0."""
+    val = None
+    env = os.environ.get("TAIJI_USAGE_BOOST_ALPHA", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_USAGE_BOOST_ALPHA tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("usage_boost_alpha", 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+    if not (val >= 0.0):  # negatif / NaN -> off
+        val = 0.0
+    return val
+
+def _forget_beta(config=None):
+    """P3: beta faktor nilai pada forget_score — default 1.0.
+    Prioritas: env TAIJI_FORGET_BETA > config forget_beta > 1.0.
+    Tak-terbaca -> 1.0 (default); negatif/NaN -> 0.0 (netralkan faktor nilai)."""
+    val = None
+    env = os.environ.get("TAIJI_FORGET_BETA", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_FORGET_BETA tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("forget_beta", 1.0))
+        except (TypeError, ValueError):
+            val = 1.0
+    if not (val >= 0.0):  # negatif / NaN -> netralkan faktor nilai
+        val = 0.0
+    return val
+
+def _min_forget_score(config=None):
+    """P3: ambang prune — default 5.0 (tinggi agar 604 chunk legacy usage=0 tidak langsung
+    terpangkas pada prune pertama). Prioritas: env TAIJI_MIN_FORGET_SCORE > config > 5.0.
+    Tak-terbaca/negatif/NaN -> 5.0 (default aman, dicatat ke log bila di-clamp)."""
+    val = None
+    env = os.environ.get("TAIJI_MIN_FORGET_SCORE", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_MIN_FORGET_SCORE tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("min_forget_score", 5.0))
+        except (TypeError, ValueError):
+            val = 5.0
+    if not (val >= 0.0):  # negatif / NaN -> default aman
+        _log(f"[Taiji] min_forget_score tak-valid ({val!r}) -> pakai default 5.0")
+        val = 5.0
+    return val
+
+def _access_flush_every(config=None):
+    """P3: flush usage tiap N ask (0 = OFF, default) — hanya menulis bila >0 & bukan read-only.
+    Prioritas: env TAIJI_ACCESS_FLUSH_EVERY > config access_flush_every > 0."""
+    val = None
+    env = os.environ.get("TAIJI_ACCESS_FLUSH_EVERY", "").strip()
+    if env:
+        try:
+            val = int(float(env))
+        except ValueError:
+            _log(f"[Taiji] TAIJI_ACCESS_FLUSH_EVERY tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = int(src.get("access_flush_every", 0))
+        except (TypeError, ValueError):
+            val = 0
+    return val if val > 0 else 0
+
+def _protect_usage_min(config=None):
+    """P3: ambang protected core — chunk dengan usage_count >= nilai ini tak pernah di-prune.
+    Default 3. Prioritas: env TAIJI_PROTECT_USAGE_MIN > config protect_usage_min > 3.
+    Tak-terbaca/negatif/NaN -> 3 (default aman)."""
+    val = None
+    env = os.environ.get("TAIJI_PROTECT_USAGE_MIN", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_PROTECT_USAGE_MIN tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("protect_usage_min", 3))
+        except (TypeError, ValueError):
+            val = 3.0
+    if not (val >= 0.0):  # negatif / NaN -> default aman
+        val = 3.0
+    return int(val)
+
 # --- BACKEND EMBEDDING: fastembed (semantic, ONNX tanpa torch) vs hash-crc32 (legacy) ---
 # PLAN §2.3: all-MiniLM-L6-v2 (384-dim) via fastembed; overlay TAIJI_EMBEDDING_MODEL untuk model lain.
 # Marker embedding.json di DATA_DIR mencatat backend yang membangun vectors.npy
@@ -374,6 +510,33 @@ class TaijiVectorDB:
         # P2: dual-space Poincare-Lorentz fusion (arXiv:2511.18808) — default 0.0 (OFF)
         # sehingga Stage-1 BM25x2+cosine utuh; env TAIJI_HYP_FUSION_WEIGHT > config > 0.0
         self.hyp_fusion_weight = _hyp_fusion_weight(c)
+        # P3: reconsolidation & adaptive forgetting (arXiv:2609.16053/2606.12945) —
+        # semua default aman: boost OFF, flush OFF (0), ambang prune tinggi (5.0),
+        # protected core (solution / usage >= protect_usage_min), safety floor min_keep
+        self.usage_boost_alpha = _usage_boost_alpha(c)
+        self.forget_beta = _forget_beta(c)
+        self.min_forget_score = _min_forget_score(c)
+        self.access_flush_every = _access_flush_every(c)
+        self.protect_usage_min = _protect_usage_min(c)
+        self.forget_kind_weights = dict(_FORGET_KIND_WEIGHTS)
+        for _src in (CFG.get("forget_kind_weights"), c.get("forget_kind_weights")):
+            if isinstance(_src, dict):
+                for _k, _v in _src.items():
+                    try:
+                        self.forget_kind_weights[str(_k)] = float(_v)
+                    except (TypeError, ValueError):
+                        pass
+        try:
+            self.forget_slug_bonus = float(c.get("forget_slug_bonus", CFG.get("forget_slug_bonus", 0.2)))
+        except (TypeError, ValueError):
+            self.forget_slug_bonus = 0.2
+        try:
+            self.prune_min_keep = int(c.get("prune_min_keep", CFG.get("prune_min_keep", 50)))
+        except (TypeError, ValueError):
+            self.prune_min_keep = 50
+        if self.prune_min_keep < 0:
+            self.prune_min_keep = 50
+        self._ask_count = 0  # P3: penghitung ask untuk flush periodik
         self.texts = []
         self.vectors = []  # shape (N, 2, dim): [f0_explicate, f_deep_implicate]
         self.metas = []
@@ -685,6 +848,19 @@ class TaijiVectorDB:
                 meta["supersedes"] = cleaned
             else:
                 meta.pop("supersedes", None)
+        # P3: usage tracking — chunk baru mulai usage_count=0 / last_accessed_at=None;
+        # nilai tak-valid dipaksa aman. Chunk legacy TANPA field tetap valid (baca defensif).
+        uc = meta.get("usage_count")
+        if isinstance(uc, bool) or not isinstance(uc, int) or uc < 0:
+            meta["usage_count"] = 0
+        if not isinstance(meta.get("last_accessed_at"), str):
+            meta["last_accessed_at"] = None
+        # P3: pinned/ephemeral — dipertahankan hanya bila bool True; selain itu dibuang
+        # (False tidak perlu disimpan; non-bool = tak-valid; chunk legacy tetap bersih)
+        if meta.get("pinned") is not True:
+            meta.pop("pinned", None)
+        if meta.get("ephemeral") is not True:
+            meta.pop("ephemeral", None)
         return meta
 
     @staticmethod
@@ -731,6 +907,177 @@ class TaijiVectorDB:
             self.learn(text, meta, save=False)
         self._save()
         return {"stored": True, "count": len(items), "n": len(self.texts), "dim": self.dim}
+
+    # ------------------------------------------- P3: adaptive forgetting & reconsolidation
+    @staticmethod
+    def _is_canon(meta) -> bool:
+        """Immortal canon: pinned=True ATAU (kind ∈ {doc, solution} dan bukan ephemeral).
+        Tak pernah dilupakan/di-prune, berapa pun usianya (payload P3)."""
+        if not isinstance(meta, dict) or not meta:
+            return False
+        if meta.get("pinned") is True:
+            return True
+        return (str(meta.get("kind") or "doc") in ("doc", "solution")
+                and meta.get("ephemeral") is not True)
+
+    def _value_m(self, meta: dict) -> float:
+        """Bobot nilai lupa m — makin tinggi makin mahal dilupakan (hanya chunk eligible).
+        Kind tak dikenal -> 0.5 (material kerja); slug -> +forget_slug_bonus (0.2)."""
+        kind = str(meta.get("kind") or "note")
+        try:
+            m = float(self.forget_kind_weights.get(kind, 0.5))
+        except (TypeError, ValueError):
+            m = 0.5
+        if meta.get("slug"):
+            m += self.forget_slug_bonus
+        return m
+
+    def _ref_dt(self):
+        """Jam relatif korpus-head: t0 terbesar dari (created_at | last_accessed_at) semua
+        chunk AKTIF. Dormansi membekukan penuaan; nol/tak-terbaca -> None (lupa = 0.0)."""
+        head = None
+        for m in self.metas:
+            if not m or m.get("status") == "deprecated":
+                continue
+            for key in ("last_accessed_at", "created_at"):
+                dt = _parse_dt(m.get(key))
+                if dt is not None and (head is None or dt > head):
+                    head = dt
+        return head
+
+    def forget_score(self, meta, beta=None, ref_dt=None) -> float:
+        """Skor lupa P3 (arXiv:2609.16053 / 2606.12945): delta_t^0.7 × 1/(1+usage) × 1/(1+β·m).
+
+        - Immortal canon (lihat _is_canon) -> 0.0 mutlak, berapa pun usianya.
+        - delta_t dari jam RELATIF korpus-head (ref_dt, bukan wall-clock): dormansi beku;
+          last_active = max(created_at, last_accessed_at); tanpa timestamp valid -> 0.0
+          (chunk legacy tanpa waktu = kebal, bukan kandidat).
+        - usage_count >= 0 (tak-valid -> 0); beta default self.forget_beta
+          (env TAIJI_FORGET_BETA > config > 1.0; NaN/negatif -> 0.0 = netral).
+        - Boost usage di ask() default alpha=0.0 -> determinisme query-identik terjaga.
+        """
+        if not isinstance(meta, dict) or not meta:
+            return 0.0
+        if self._is_canon(meta):
+            return 0.0
+        try:
+            b = self.forget_beta if beta is None else float(beta)
+        except (TypeError, ValueError):
+            b = self.forget_beta
+        if not (b >= 0.0):  # NaN/negatif -> netralkan faktor nilai
+            b = 0.0
+        if ref_dt is None:
+            ref_dt = self._ref_dt()
+        last = _parse_dt(meta.get("last_accessed_at"))
+        created = _parse_dt(meta.get("created_at"))
+        if created is not None and (last is None or created > last):
+            last = created
+        if last is None or ref_dt is None:
+            return 0.0
+        delta_t = (ref_dt - last).total_seconds() / 86400.0
+        if delta_t <= 0.0:
+            return 0.0
+        try:
+            usage = int(meta.get("usage_count") or 0)
+        except (TypeError, ValueError):
+            usage = 0
+        if usage < 0:
+            usage = 0
+        return ((delta_t ** 0.7)
+                * (1.0 / (1.0 + usage))
+                * (1.0 / (1.0 + b * self._value_m(meta))))
+
+    def prune(self, min_forget_score=None, limit=20, dry_run=True, min_keep=None) -> dict:
+        """P3 housekeeping: tandai chunk eligible tak-bernilai -> status='deprecated' (REVERSIBLE).
+
+        Tiga jaring pengaman (dormancy & amnesia safeguards):
+        1. Immortal canon tak pernah disentuh: pinned, kind doc/solution (bukan ephemeral),
+           dan usage_count >= protect_usage_min (default 3).
+        2. Jam relatif korpus-head: korpus dorman total -> nol kandidat (anti massa amnesia).
+        3. Safety floor: jumlah active tak pernah turun di bawah min_keep
+           (default CFG prune_min_keep = 50; bila active <= min_keep -> nol deprecasi).
+        dry_run=True (default): pratinjau tanpa tulis — aman walau TAIJI_READ_ONLY=1.
+        dry_run=False: menulis disk; di read-only melewat RuntimeError (kedua lapis jaga).
+        """
+        try:
+            limit = max(1, min(int(limit), 200))
+        except (TypeError, ValueError):
+            limit = 20
+        if min_forget_score is None:
+            thr = self.min_forget_score
+        else:
+            try:
+                thr = float(min_forget_score)
+            except (TypeError, ValueError):
+                thr = self.min_forget_score
+            if not (thr >= 0.0):  # NaN/negatif -> default aman
+                thr = self.min_forget_score
+        if min_keep is None:
+            base_keep = self.prune_min_keep
+        else:
+            try:
+                base_keep = max(0, int(min_keep))
+            except (TypeError, ValueError):
+                base_keep = self.prune_min_keep
+        if not dry_run and _read_only_enabled():
+            raise RuntimeError(
+                "TAIJI_READ_ONLY=1 — prune(dry_run=False) menulis disk; "
+                "jalankan dry_run=True untuk pratinjau")
+        active_total = sum(1 for m in self.metas if m and m.get("status") != "deprecated")
+        allowed = max(0, active_total - base_keep)  # safety floor
+        ref = self._ref_dt()
+        protect = self.protect_usage_min
+        cand, protected = [], 0
+        for idx, m in enumerate(self.metas):
+            if not m or m.get("status") == "deprecated":
+                continue
+            if self._is_canon(m):
+                protected += 1
+                continue
+            try:
+                usage = int(m.get("usage_count") or 0)
+            except (TypeError, ValueError):
+                usage = 0
+            if usage < 0:
+                usage = 0
+            if usage >= protect:
+                protected += 1
+                continue
+            fs = self.forget_score(m, ref_dt=ref)
+            if fs > 0.0 and fs >= thr:
+                cand.append((fs, idx, m, usage))
+        # skor tertinggi dulu; skor sama -> created_at paling tua (None dianggap paling tua)
+        cand.sort(key=lambda x: (-x[0], str(x[2].get("created_at") or "")))
+        sel = cand[:min(limit, allowed)]
+        items = [{"index": i, "slug": m.get("slug"), "kind": m.get("kind") or "doc",
+                  "created_at": m.get("created_at"), "usage_count": u,
+                  "forget_score": round(fs, 4)}
+                 for fs, i, m, u in sel]
+        out = {
+            "dry_run": bool(dry_run),
+            "min_forget_score": thr,
+            "limit": limit,
+            "active_before": active_total,
+            "active_after": active_total if dry_run else active_total - len(sel),
+            "min_keep_effective": base_keep,
+            "protected": protected,
+            "candidates_total": len(cand),
+            "selected": len(sel),
+            "marked": 0,
+            "items": items,
+            "ref_dt": ref.isoformat(timespec="seconds") if ref else None,
+        }
+        if dry_run:
+            if len(cand) > len(sel):
+                out["note"] = (f"{len(cand)} kandidat eligible, {len(sel)} dipilih "
+                               f"(limit/floor) — naikkan limit atau turunkan min_forget_score")
+            return out
+        for _fs, idx, _m, _u in sel:
+            self.metas[idx]["status"] = "deprecated"
+        if sel:
+            self._save()
+        out["marked"] = len(sel)
+        return out
 
     # Alias agar MCP tidak bingung
     def add(self, text, metadata=None):
@@ -973,6 +1320,13 @@ class TaijiVectorDB:
                 age = self._age_days(meta.get("created_at"))
                 if age is not None:
                     combined /= (1.0 + self.freshness_alpha * age)
+            # P3: usage boost — combined *= (1 + alpha * log1p(usage_count)); alpha=0 (default)
+            # = no-op sehingga determinism query-identik antar-panggilan & golden set terjamin.
+            if self.usage_boost_alpha > 0.0:
+                _uc = meta.get("usage_count", 0)
+                if isinstance(_uc, bool) or not isinstance(_uc, int) or _uc < 0:
+                    _uc = 0
+                combined *= 1.0 + self.usage_boost_alpha * math.log1p(_uc)
             scored.append((idx, combined, resonance, depth_score))
         
         # Sort by combined score descending
@@ -1064,6 +1418,25 @@ class TaijiVectorDB:
             top_bm25 = float(bm25_scores[top_idx]) if top_idx < len(bm25_scores) else 0.0
             if all_high_res and top_bm25 <= 0.0:
                 return []
+        # P3: tracking akses IN-MEMORY hanya untuk chunk yang benar-benar dikembalikan —
+        # tanpa _save() per ask (lihat flush periodik di atas; read-only aman: nol tulis disk)
+        _now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for r in out[:k]:
+            m = r.get("metadata")
+            if isinstance(m, dict):
+                try:
+                    m["usage_count"] = int(m.get("usage_count") or 0) + 1
+                except (TypeError, ValueError):
+                    m["usage_count"] = 1
+                m["last_accessed_at"] = _now
+        # P3: flush periodik usage — SETELAH inkremen (ask ke-N menyertakan increment-nya);
+        # tiap N ask (access_flush_every>0) & bukan read-only; default 0 = OFF
+        # (nol I/O per ask; usage ikut persist pada learn/learn_batch/prune berikutnya)
+        self._ask_count += 1
+        if (self.access_flush_every > 0
+                and self._ask_count % self.access_flush_every == 0
+                and not _read_only_enabled()):
+            self._save()
         return out[:k]
     def search(self, query, top_k=None):
         return self.ask(query, top_k)

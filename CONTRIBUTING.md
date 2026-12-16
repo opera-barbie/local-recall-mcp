@@ -18,8 +18,8 @@ Repository: https://github.com/opera-barbie/local-recall-mcp
 
 ## (b) 4 bounded tools & zero-external-embedding invariants
 
-- The MCP server exposes exactly 4 tools: `taiji_ask`, `taiji_learn`,
-  `taiji_feel`, `taiji_reload`. Do not add new public MCP tools without a
+- The MCP server exposes exactly 5 tools: `taiji_ask`, `taiji_learn`,
+  `taiji_feel`, `taiji_reload`, `taiji_prune`. Do not add new public MCP tools without a
   design review.
 - Core code makes zero outbound network calls and requires no external
   embedding service. The optional fastembed reranker is strictly local

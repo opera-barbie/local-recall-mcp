@@ -1,7 +1,7 @@
 # thinker_mcp_server.py
 # MCP Server untuk TaijiVectorDB + jembatan ke taiji_config.json
 # Usage: python thinker_mcp_server.py   (stdio; JANGAN print ke stdout)
-import json, os, sys, time, inspect
+import json, os, sys, time, math, inspect
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -157,6 +157,7 @@ mcp = MCPServer(
 def taiji_learn(text: str, metadata: dict = None) -> dict:
     """Store explicit or high-value domain notes/chunks into vault (never personal user facts). Disabled when TAIJI_READ_ONLY=1. Gunakan metadata slug bila ada sumber kanonik; jangan otomatis untuk semua hal.
     kind='solution' convention (Fase 5B): set metadata={"kind": "solution"} for compact Problem -> Root Cause -> Verified Fix notes, so solved patterns can be reused without re-reasoning; allowed kinds: doc (default) | note | solution. created_at is auto-stamped (UTC ISO-8601).
+    P3 lifecycle kind: 'doc' (default) = immortal canonical knowledge & 'solution' = immortal verified fixes — NEVER eligible for taiji_prune regardless of age; 'note' = temporary working note eligible for taiji_prune unless metadata "pinned": true. Optional flags: "pinned": true (immortal, any kind) and "ephemeral": true (opts a doc/solution OUT of canon into forgettable working material). usage_count/last_accessed_at are auto-managed by taiji_ask.
     P1 freshness: optional metadata "status" ("active" default | "deprecated" — chunk lama bertanda deprecated disembunyikan dari taiji_ask) dan "supersedes" (slug lama, str atau list[str] — chunk lama yang disebut disembunyikan selama chunk baru aktif; supersedes dinormalisasi jadi list[str] non-kosong)."""
     text = _require_text(text, "text")
     if metadata is not None and not isinstance(metadata, dict):
@@ -328,6 +329,35 @@ def taiji_reload() -> dict:
     DB = TaijiVectorDB()
     return {"reloaded": True, "n": len(DB.texts) if DB else 0, "dim": CFG["dim"],
             "server_started_at": _SERVER_STARTED_AT, "data_autoreload": True}
+
+@mcp.tool()
+def taiji_prune(min_forget_score: float = None, limit: int = 20, dry_run: bool = True) -> dict:
+    """Housekeeping (P3): rank active chunks by forget score and mark the least valuable as status='deprecated' — REVERSIBLE (P1: ask(include_superseded=True) still shows them; clear status to restore).
+    forget score uses an activity-relative clock (age measured against the corpus-head timestamp, so a dormant vault never mass-forgets). IMMORTAL CANON never touched: pinned=true, kind='doc' or 'solution' (unless ephemeral=true), and chunks with usage_count >= protect_usage_min (default 3) — only unused 'note'/ephemeral working chunks are eligible. Safety floor: active count never drops below min_keep (default 50, CFG prune_min_keep).
+    dry_run=True (default): safe preview — works even under TAIJI_READ_ONLY=1, writes nothing.
+    dry_run=False: actually deprecates and persists — requires writable mode (TAIJI_READ_ONLY=1 -> error).
+    min_forget_score: threshold (default env TAIJI_MIN_FORGET_SCORE / config, else 5.0); higher = more conservative. limit: max chunks to select (1-200)."""
+    if DB is None:
+        raise ToolError("DB belum siap; periksa taiji_config.json dan log server, lalu coba lagi")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+        raise ToolError(f"limit harus integer 1..200, diterima {limit!r}; contoh: limit=20")
+    if min_forget_score is not None:
+        if isinstance(min_forget_score, bool) or not isinstance(min_forget_score, (int, float)):
+            raise ToolError(f"min_forget_score harus angka >= 0.0, diterima {min_forget_score!r}; contoh: min_forget_score=5.0")
+        if not math.isfinite(float(min_forget_score)) or float(min_forget_score) < 0.0:
+            raise ToolError(f"min_forget_score harus finite >= 0.0, diterima {min_forget_score!r}; contoh: min_forget_score=5.0")
+    if not isinstance(dry_run, bool):
+        raise ToolError(f"dry_run harus bool, diterima {dry_run!r}; contoh: dry_run=True")
+    # Read-only hanya menghalangi TULISAN: pratinjau dry_run tetap boleh
+    # (defence-in-depth: DB.prune juga menjaga TAIJI_READ_ONLY sendiri)
+    if not dry_run and _read_only():
+        raise ToolError("TAIJI_READ_ONLY=1 — prune(dry_run=False) menulis disk; jalankan dry_run=True untuk pratinjau atau nonaktifkan read-only")
+    if not hasattr(DB, "prune"):
+        raise ToolError("DB tidak mendukung prune(); perbarui taiji_vectordb.py lalu jalankan taiji_reload")
+    try:
+        return DB.prune(min_forget_score=min_forget_score, limit=limit, dry_run=dry_run)
+    except (ValueError, RuntimeError) as e:
+        raise ToolError(str(e))
 
 @mcp.resource("taiji://db/state")
 def db_state() -> str:
