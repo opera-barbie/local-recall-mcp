@@ -148,6 +148,30 @@ def load_taiji_config():
 
 CFG = load_taiji_config()
 
+def _freshness_alpha(config=None):
+    """P1: alpha decay umur — combined score /= (1 + alpha * age_days).
+    Default 0.0 (OFF) sehingga golden set tak berubah kecuali diaktifkan eksplisit.
+    Prioritas: env TAIJI_FRESHNESS_ALPHA (float >= 0.0) > config (per-instance taiji_config.json
+    / CFG['freshness_alpha']) > 0.0. Nilai negatif/NaN/tak-terbaca -> 0.0 (off)."""
+    val = None
+    env = os.environ.get("TAIJI_FRESHNESS_ALPHA", "").strip()
+    if env:
+        try:
+            val = float(env)
+        except ValueError:
+            _log(f"[Taiji] TAIJI_FRESHNESS_ALPHA tidak valid ({env!r}) -> abaikan, pakai config")
+    if val is None:
+        src = dict(CFG)
+        if config:
+            src.update(config)
+        try:
+            val = float(src.get("freshness_alpha", 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+    if not (val >= 0.0):  # negatif / NaN -> off
+        val = 0.0
+    return val
+
 # --- BACKEND EMBEDDING: fastembed (semantic, ONNX tanpa torch) vs hash-crc32 (legacy) ---
 # PLAN §2.3: all-MiniLM-L6-v2 (384-dim) via fastembed; overlay TAIJI_EMBEDDING_MODEL untuk model lain.
 # Marker embedding.json di DATA_DIR mencatat backend yang membangun vectors.npy
@@ -295,6 +319,9 @@ class TaijiVectorDB:
         self.top_k = c.get("top_k") or CFG.get("top_k", 5)
         self.use_lorentz_ip = c.get("use_lorentz_ip", CFG.get("use_lorentz_ip", True))
         self.max_norm = c.get("max_norm", CFG.get("max_norm", 0.98))
+        # P1: freshness decay deterministik (arXiv:2606.01435) — default 0.0 (OFF),
+        # env TAIJI_FRESHNESS_ALPHA > config freshness_alpha > 0.0 (lihat _freshness_alpha)
+        self.freshness_alpha = _freshness_alpha(c)
         self.texts = []
         self.vectors = []  # shape (N, 2, dim): [f0_explicate, f_deep_implicate]
         self.metas = []
@@ -569,16 +596,37 @@ class TaijiVectorDB:
 # taiji_vectordb.py - PART 2/4
     # --- Fase 5A: metamemory provenance (created_at/kind) — additive, legacy tetap valid ---
     _KINDS = ("doc", "note", "solution")
+    # P1: status deterministik (arXiv:2606.01435) — default 'active' untuk chunk baru
+    _STATUS = ("active", "deprecated")
 
     @staticmethod
     def _provenance(metadata):
         """Salinan metadata + created_at (UTC ISO-8601, hanya bila absen) & kind (default 'doc').
-        Chunk legacy tanpa field ini tetap valid (dibaca sebagai None/'doc')."""
+        Chunk legacy tanpa field ini tetap valid (dibaca sebagai None/'doc').
+        P1: normalisasi status ('active'|'deprecated', tak-valid -> 'active') dan
+        supersedes (str | list[str] -> list[str] stripped non-kosong; kosong -> dihapus)."""
         meta = dict(metadata or {})
         if not meta.get("created_at"):
             meta["created_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if meta.get("kind") not in TaijiVectorDB._KINDS:
             meta["kind"] = "doc"
+        # P1: status — legacy/tak-valid -> 'active'; 'deprecated' dipertahankan
+        if meta.get("status") not in TaijiVectorDB._STATUS:
+            meta["status"] = "active"
+        # P1: supersedes — str | list[str] -> list[str] stripped non-kosong
+        sup = meta.get("supersedes")
+        if sup is not None:
+            if isinstance(sup, str):
+                items = [sup]
+            elif isinstance(sup, (list, tuple)):
+                items = list(sup)
+            else:
+                items = []
+            cleaned = [str(s).strip() for s in items if str(s).strip()]
+            if cleaned:
+                meta["supersedes"] = cleaned
+            else:
+                meta.pop("supersedes", None)
         return meta
 
     @staticmethod
@@ -685,12 +733,15 @@ class TaijiVectorDB:
             _log(f"[TaijiVectorDB] semantic rerank gagal ({e}) -> pakai stage-1 saja")
             return {}
 
-    def ask(self, query, top_k=None, feel_threshold=None, max_chars=None):
+    def ask(self, query, top_k=None, feel_threshold=None, max_chars=None, include_superseded=False):
         """
         Hybrid search: BM25 + vectorized Lorentz IP + bidirectional resonance.
         feel_threshold: filter results with resonance < threshold (default None = no gate).
         max_chars: Fase 5B — batas total karakter teks seluruh hasil (default: env
         TAIJI_MAX_CHARS; None = tanpa batas). Trim di batas kalimat/kata.
+        include_superseded: P1 — True = tampilkan juga chunk status='deprecated' dan chunk
+        yang disupersede chunk AKTIF lain (default False = sembunyikan keduanya; chunk legacy
+        tanpa status/supersedes selalu diperlakukan 'active').
         """
         self._maybe_reload()
         k = top_k or self.top_k
@@ -701,6 +752,19 @@ class TaijiVectorDB:
                 max_chars = int(_env_mc)
         if not self.vectors:
             return []
+        # P1: kumpulkan slug yang disupersede chunk AKTIF lain — chunk deprecated TIDAK
+        # boleh men-suppress penerusnya (hanya chunk active yang men-suppress).
+        superseded_slugs = set()
+        if not include_superseded:
+            for m in self.metas:
+                if not m or (m.get("status") or "active") != "active":
+                    continue
+                s = m.get("supersedes")
+                if isinstance(s, str):
+                    if s.strip():
+                        superseded_slugs.add(s.strip())
+                elif isinstance(s, (list, tuple)):
+                    superseded_slugs.update(str(x).strip() for x in s if str(x).strip())
         t_ask = time.perf_counter()
         
         # T1: Rebuild BM25 if dirty
@@ -798,6 +862,12 @@ class TaijiVectorDB:
             if sem_bonus:
                 # Fase 4: bonus semantic hanya saat BM25 lemah (query parafrase/sinonim)
                 combined *= 1.0 + SEM_ALPHA * sem_bonus.get(idx, 0.0)
+            # P1: freshness decay — score /= (1 + alpha * age_days); alpha=0 (default) = no-op,
+            # sehingga draft tua tidak pernah menyalahi keputusan baru bila decay diaktifkan.
+            if self.freshness_alpha > 0.0:
+                age = self._age_days(meta.get("created_at"))
+                if age is not None:
+                    combined /= (1.0 + self.freshness_alpha * age)
             scored.append((idx, combined, resonance, depth_score))
         
         # Sort by combined score descending
@@ -823,6 +893,13 @@ class TaijiVectorDB:
             # Dedup source+heading: hanya bila slug DAN heading_path keduanya ada
             slug = str(meta.get("slug") or "")
             heading = str(meta.get("heading_path") or "")
+            # P1: filter deterministik SEBELUM top-k final — chunk 'deprecated' atau chunk
+            # yang disupersede chunk aktif lain dikesampingkan (include_superseded=True = tampilkan)
+            if not include_superseded:
+                if (meta.get("status") or "active") == "deprecated":
+                    continue
+                if slug and slug in superseded_slugs:
+                    continue
             if slug and heading:
                 src_key = (slug, heading)
                 if src_key in seen_src:
@@ -857,6 +934,8 @@ class TaijiVectorDB:
                 # Fase 5A: provenance per hasil (legacy tanpa created_at -> None/'doc', tetap valid)
                 "created_at": meta.get("created_at"),
                 "kind": meta.get("kind") or "doc",
+                # P1: status per hasil — legacy tanpa status -> 'active'
+                "status": meta.get("status") or "active",
                 "age_days": self._age_days(meta.get("created_at")),
                 # Fase 5B: True bila teks dipotong oleh max_chars (budget habis -> berhenti)
                 "truncated": truncated,

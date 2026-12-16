@@ -1,7 +1,7 @@
 # thinker_mcp_server.py
 # MCP Server untuk TaijiVectorDB + jembatan ke taiji_config.json
 # Usage: python thinker_mcp_server.py   (stdio; JANGAN print ke stdout)
-import json, os, sys, time
+import json, os, sys, time, inspect
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -156,7 +156,8 @@ mcp = MCPServer(
 @mcp.tool()
 def taiji_learn(text: str, metadata: dict = None) -> dict:
     """Store explicit or high-value domain notes/chunks into vault (never personal user facts). Disabled when TAIJI_READ_ONLY=1. Gunakan metadata slug bila ada sumber kanonik; jangan otomatis untuk semua hal.
-    kind='solution' convention (Fase 5B): set metadata={"kind": "solution"} for compact Problem -> Root Cause -> Verified Fix notes, so solved patterns can be reused without re-reasoning; allowed kinds: doc (default) | note | solution. created_at is auto-stamped (UTC ISO-8601)."""
+    kind='solution' convention (Fase 5B): set metadata={"kind": "solution"} for compact Problem -> Root Cause -> Verified Fix notes, so solved patterns can be reused without re-reasoning; allowed kinds: doc (default) | note | solution. created_at is auto-stamped (UTC ISO-8601).
+    P1 freshness: optional metadata "status" ("active" default | "deprecated" — chunk lama bertanda deprecated disembunyikan dari taiji_ask) dan "supersedes" (slug lama, str atau list[str] — chunk lama yang disebut disembunyikan selama chunk baru aktif; supersedes dinormalisasi jadi list[str] non-kosong)."""
     text = _require_text(text, "text")
     if metadata is not None and not isinstance(metadata, dict):
         raise ToolError(f"metadata harus dict atau None, diterima {type(metadata).__name__}; contoh: metadata={{\"slug\": \"...\"}}")
@@ -178,10 +179,11 @@ def taiji_learn(text: str, metadata: dict = None) -> dict:
     return res
 
 @mcp.tool()
-def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_chars: int = None) -> dict:
+def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_chars: int = None, include_superseded: bool = False) -> dict:
     """Primary vault/corpus search (NOT personal user facts - use gbrain; skip if answer is in active workspace files). Stage-1 (BM25x2+cosine_f0) auto-triggers multilingual reranker when bm25_max<7.5. Obey status: MATCH_FOUND (resonance<=0.78, score>=0.020) -> cite & answer; LOW_CONFIDENCE (0.78<resonance<=0.83 or 0.018<=score<0.020) -> hint only, verify source; NO_CONFIDENT_MATCH (resonance>0.83 or score<0.018) -> DO NOT use chunks, state absence and fall back.
     feel_threshold: optional 0.0-1.0 - gate query-level (tolak semua bila semua resonance > threshold dan BM25 puncak <= 0).
-    max_chars: optional total char budget across returned chunks (default env TAIJI_MAX_CHARS, else 4500); trimmed at word/sentence boundary, 'truncated': true marks a cut chunk."""
+    max_chars: optional total char budget across returned chunks (default env TAIJI_MAX_CHARS, else 4500); trimmed at word/sentence boundary, 'truncated': true marks a cut chunk.
+    include_superseded: optional bool (default false) - P1 deterministic freshness: false = sembunyikan chunk status='deprecated' dan chunk lama yang disupersede chunk aktif (supersedes); true = tampilkan semua. Chunk legacy tanpa field tetap tampil sebagai 'active'."""
     query = _require_text(query, "query")
     t0 = time.perf_counter()
     if top_k is None:
@@ -211,10 +213,21 @@ def taiji_ask(query: str, top_k: int = 5, feel_threshold: float = None, max_char
             max_chars = 4500
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 100:
         raise ToolError(f"max_chars harus integer >= 100 (karakter total), diterima {max_chars!r}; contoh: max_chars=4500")
+    # P1: include_superseded harus bool murni
+    if not isinstance(include_superseded, bool):
+        raise ToolError(f"include_superseded harus bool, diterima {include_superseded!r}; contoh: include_superseded=False")
     if DB is None:
         raise ToolError("DB belum siap; periksa taiji_config.json dan log server, lalu coba lagi")
     if hasattr(DB, "ask"):
-        out = DB.ask(query, top_k=k, feel_threshold=feel_threshold, max_chars=max_chars)
+        _ask_kw = {"top_k": k, "feel_threshold": feel_threshold, "max_chars": max_chars}
+        # P1: forward include_superseded hanya bila signature DB.ask mendukung
+        # (stub/custom DB tanpa parameter itu tetap jalan tanpa error)
+        try:
+            if "include_superseded" in inspect.signature(DB.ask).parameters:
+                _ask_kw["include_superseded"] = include_superseded
+        except (TypeError, ValueError):
+            pass
+        out = DB.ask(query, **_ask_kw)
     elif hasattr(DB, "search"):
         out = DB.search(query, top_k=k)
     elif hasattr(DB, "query"):
