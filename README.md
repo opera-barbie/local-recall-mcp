@@ -83,7 +83,7 @@ python -c "from taiji_vectordb import TaijiVectorDB; db=TaijiVectorDB(); db.lear
 | `taiji_reload` | — | `reloaded`, `n`, `dim` | Reload index from `TAIJI_DATA_DIR` into RAM after external ingest |
 | `taiji_prune` | `min_forget_score` (float ≥ 0), `limit` (1-200), `dry_run` (bool, default `true`) | `dry_run`, `min_keep_effective`, `active_before`/`active_after`, `protected`, `candidates_total`, `selected`, `marked`, `items[]`, `ref_dt` | **P3 housekeeping (reversible)**: marks least-valuable active chunks `deprecated` via an **activity-relative clock** (a dormant vault never mass-forgets). **Immortal canon never touched**: `pinned=true`, `kind=doc`/`solution` (unless `ephemeral`), `usage ≥ 3` — only unused `note`/`ephemeral` working chunks are eligible; safety floor `min_keep` (default 50). `dry_run=true` preview works even under `TAIJI_READ_ONLY=1` |
 
-> **P4 optional**: `taiji_ask(expand_links=True)` menambah konteks 1-hop `[[wikilink]]`/slug dari seed `MATCH_FOUND` (default OFF via `TAIJI_EXPAND_LINKS`; fail-safe anti-zombie, fan-effect, anti-query-drift, budget `max_chars × 0.30`; hasil ekspansi di tail dengan `expanded_from`).
+> **P4 optional**: `taiji_ask(expand_links=True)` adds 1-hop context `[[wikilink]]`/slug from `MATCH_FOUND` seed (default OFF via `TAIJI_EXPAND_LINKS`; fail-safe anti-zombie, fan-effect, anti-query-drift, budget `max_chars × 0.30`; expansion results appended to tail with `expanded_from`).
 
 ---
 
